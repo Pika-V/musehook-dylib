@@ -56,6 +56,7 @@ static CGRect UIAccessibilityConvertFrameToScreenCoordinates(CGRect rect, UIView
 @property (nonatomic, strong) id accessibilityContainer;
 @property (nonatomic, assign) int32_t uid;
 @property (nonatomic, assign) CGRect frame;
+@property (nonatomic, readonly) CGRect accessibilityFrame;
 - (void)setSemanticsNode:(const void *)node;
 - (id)search:(CGPoint)point;
 - (BOOL)accessibilityActivate;
@@ -63,6 +64,7 @@ static CGRect UIAccessibilityConvertFrameToScreenCoordinates(CGRect rect, UIView
 static NSUInteger originalNodeUpdates;
 static NSUInteger originalActivations;
 @implementation SemanticsObject
+- (CGRect)accessibilityFrame { return self.frame; }
 - (void)setSemanticsNode:(const void *)node { originalNodeUpdates++; }
 - (id)search:(CGPoint)point {
     if (!CGRectContainsPoint(self.frame, point)) return nil;
@@ -97,6 +99,13 @@ static _Atomic(BOOL) gFlutterTouchHooksInstalled;
 static _Atomic(NSUInteger) gFlutterSemanticsTitlesCaptured;
 static _Atomic(NSUInteger) gFlutterSelectedTitles;
 static NSString *gFlutterSelectedTitle, *gFlutterSelectedNode;
+static NSString *gFlutterLastHit;
+static NSMutableArray<NSString *> *gFlutterTitleEvents;
+static NSMutableDictionary *backfilledTitles;
+static void muse_backfill_selected_title(NSString *url, NSString *title) {
+    if (!backfilledTitles) backfilledTitles = [NSMutableDictionary dictionary];
+    backfilledTitles[url] = title;
+}
 static void add_candidate(NSString *url, NSString *title, NSDictionary *headers, NSString *source) {}
 static void mlog(NSString *format, ...) {}
 #include "CaptureParser.inc"
@@ -202,7 +211,50 @@ int main(void) {
         require([title accessibilityActivate] && originalActivations == 1, @"original accessibility activation preserved");
         flush();
         require([gFlutterSelectedTitle isEqualToString:clicked], @"accessibility activation uses the selected node");
-        puts("PASS: actual Flutter title hooks, second-card hit-testing, frozen click title, scroll/cancel rejection and original callbacks");
+
+        // Reproduce r2: an empty/control tap between selection and AVPlayer
+        // cleared the valid title. The retained title must survive this tap.
+        dispatch_sync(gMediaCaptureQueue, ^{ gFlutterTitleSelection = [MuseTitleSelection new]; });
+        touch.position = CGPointMake(60, 170); touch.timestamp = 4;
+        [controller touchesBegan:touches withEvent:event]; touch.timestamp = 4.1;
+        [controller touchesEnded:touches withEvent:event]; flush();
+        touch.position = CGPointMake(180, 350); touch.timestamp = 5;
+        [controller touchesBegan:touches withEvent:event]; touch.timestamp = 5.1;
+        [controller touchesEnded:touches withEvent:event]; flush();
+        require([gFlutterSelectedTitle isEqualToString:clicked], @"empty/control tap cannot erase captured video title");
+        dispatch_sync(gMediaCaptureQueue, ^{ bound = muse_title_for_current_media(@"https://cdn.example/after-controls.mp4"); });
+        require([bound isEqualToString:clicked], @"player source after a control tap still binds clicked title");
+
+        // Reproduce a player created before touch-up: it has already been seen
+        // by the model, but the title must be backfilled for that exact gesture.
+        NSString *earlyURL = @"https://cdn.example/early-player.mp4";
+        touch.position = CGPointMake(60, 170); touch.timestamp = 6;
+        [controller touchesBegan:touches withEvent:event];
+        dispatch_sync(gMediaCaptureQueue, ^{ bound = muse_title_for_current_media(earlyURL); });
+        require(bound == nil, @"uncommitted tap does not label an early player yet");
+        touch.timestamp = 6.1; [controller touchesEnded:touches withEvent:event]; flush();
+        require([backfilledTitles[earlyURL] isEqualToString:clicked], @"touch-up backfills the player that changed during this tap");
+        require([gFlutterTitleEvents.lastObject containsString:@"已补回"], @"race recovery is diagnosed");
+
+        // Flattened Flutter semantics: image/title can be sibling list nodes,
+        // without a native card parent. The title must stay in the tapped column.
+        SemanticsObject *leftImage = node(nil, CGRectMake(20, 40, 90, 70), nil);
+        SemanticsObject *leftTitle = node(@"[LTX]左边另外一条视频", CGRectMake(20, 110, 90, 35), nil);
+        SemanticsObject *rightImage = node(nil, CGRectMake(130, 40, 90, 70), nil);
+        SemanticsObject *rightTitle = node(clicked, CGRectMake(130, 110, 90, 35), nil);
+        SemanticsObject *flatRoot = node(nil, CGRectMake(20, 40, 200, 400), @[leftImage, leftTitle, rightImage, rightTitle]);
+        flatRoot.accessibilityContainer = view;
+        gFlutterSemanticObjects = [NSHashTable weakObjectsHashTable]; register_nodes(flatRoot);
+        touch.position = CGPointMake(140, 20); touch.timestamp = 7;
+        [controller touchesBegan:touches withEvent:event]; touch.timestamp = 7.1;
+        [controller touchesEnded:touches withEvent:event]; flush();
+        require([gFlutterSelectedTitle isEqualToString:clicked], @"flattened image/title siblings use the tapped right column");
+        touch.position = CGPointMake(140, 80); touch.timestamp = 8;
+        [controller touchesBegan:touches withEvent:event]; touch.timestamp = 8.1;
+        [controller touchesEnded:touches withEvent:event]; flush();
+        require([gFlutterSelectedNode isEqualToString:muse_flutter_node_id(rightTitle)], @"direct title tap selects exact text node");
+        require(gFlutterTitleEvents.count <= 8, @"diagnostic history is bounded");
+        puts("PASS: title hooks, control taps retain selection, early player backfill, flattened card columns and original callbacks");
     }
     return 0;
 }

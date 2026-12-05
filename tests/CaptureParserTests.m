@@ -251,7 +251,22 @@ static void test_flutter_semantics_title(void) {
                  @"expired tap cannot label a later video");
     [selection selectTitle:nil node:nil at:300];
     test_require([selection titleForMedia:@"https://cdn.example/unselected.mp4" at:301] == nil,
-                 @"an unmatched tap clears pending selection");
+                 @"retained selections still expire");
+    MuseTitleSelection *controls = [MuseTitleSelection new];
+    [controls selectTitle:clickedTitle node:@"video" at:400];
+    [controls selectTitle:nil node:nil at:401];
+    test_require([[controls titleForMedia:url at:402] isEqualToString:clickedTitle],
+                 @"control/overlay tap retains the pending video title");
+    MuseTitleSelection *early = [MuseTitleSelection new];
+    NSString *oldURL = @"https://cdn.example/old.mp4";
+    [early titleForMedia:oldURL at:500];
+    NSString *baseline = early.lastMedia;
+    [early titleForMedia:url at:501.1];
+    [early selectTitle:clickedTitle node:@"early" at:501 previousMedia:baseline];
+    test_require([[early titleForMedia:url at:502] isEqualToString:clickedTitle],
+                 @"source received between pointer down and pointer up is backfilled");
+    test_require([[early titleForMedia:oldURL at:503] length] == 0,
+                 @"backfill does not rename the preceding player");
     test_require(![muse_title_media_key(@"http://localhost:6006/parse?topicId=1")
                   isEqualToString:muse_title_media_key(@"http://localhost:6006/parse?topicId=2")],
                  @"different loopback videos remain distinct");

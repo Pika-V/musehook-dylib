@@ -2280,6 +2280,8 @@ static _Atomic(BOOL) gFlutterTouchHooksInstalled;
 // These fields are owned by gMediaCaptureQueue.
 static NSString *gFlutterSelectedTitle;
 static NSString *gFlutterSelectedNode;
+static NSString *gFlutterLastHit;
+static NSMutableArray<NSString *> *gFlutterTitleEvents;
 #if TARGET_OS_IPHONE
 static NSString *muse_title_for_current_media(NSString *url);
 #endif
@@ -2511,12 +2513,16 @@ static NSString *muse_diagnostic_report(void) {
     __block NSString *address = nil;
     __block NSString *selectedTitle = nil;
     __block NSString *selectedNode = nil;
+    __block NSString *lastHit = nil;
+    __block NSString *titleEvents = nil;
     if (gMediaCaptureQueue) {
         dispatch_sync(gMediaCaptureQueue, ^{
             event = gMediaLastEvent;
             address = gMediaLastAddress;
             selectedTitle = gFlutterSelectedTitle;
             selectedNode = gFlutterSelectedNode;
+            lastHit = gFlutterLastHit;
+            titleEvents = [gFlutterTitleEvents componentsJoinedByString:@"\n"];
         });
     }
     NSString *logPath = gLogPath ?: [out_dir() stringByAppendingPathComponent:@"hook.log"];
@@ -2524,13 +2530,14 @@ static NSString *muse_diagnostic_report(void) {
         atomic_load(&gFlutterSemanticsHookInstalled) ? @"已安装" : @"未安装",
         atomic_load(&gFlutterSemanticsEnabled) ? @"已启用" : @"等待页面"];
     NSString *report = [NSString stringWithFormat:
-        @"MuseHook 点击标题配对版 2026.12.05-r2\n播放器观察点 %lu/5\nFlutter语义 %@\n语义标题捕获 %lu\n点击观察 %@，命中 %lu\n点击标题 %@\n点击节点 %@\n播放器调用 %lu\n播放地址 %lu\n最近入口 %@\n最近地址 %@\n应用数据抓取 %@\n日志 %@",
+        @"MuseHook 点击标题保留版 2026.12.05-r3\n播放器观察点 %lu/5\nFlutter语义 %@\n语义标题捕获 %lu\n点击观察 %@，命中 %lu\n点击标题 %@\n点击节点 %@\n最近命中 %@\n标题配对过程\n%@\n播放器调用 %lu\n播放地址 %lu\n最近入口 %@\n最近地址 %@\n应用数据抓取 %@\n日志 %@",
         (unsigned long)atomic_load(&gMediaHooksInstalled),
         semanticsStatus,
         (unsigned long)atomic_load(&gFlutterSemanticsTitlesCaptured),
         atomic_load(&gFlutterTouchHooksInstalled) ? @"已安装" : @"未安装",
         (unsigned long)atomic_load(&gFlutterSelectedTitles),
         selectedTitle ?: @"尚未点中视频", selectedNode ?: @"无",
+        lastHit ?: @"等待点击", titleEvents.length ? titleEvents : @"等待配对",
         (unsigned long)atomic_load(&gMediaCallsObserved),
         (unsigned long)atomic_load(&gMediaURLsObserved),
         event ?: @"等待播放", address ?: @"等待播放", muse_capture_network_report(), logPath];
@@ -2540,6 +2547,14 @@ static NSString *muse_diagnostic_report(void) {
 
 // ───────────────────────── 入口 ─────────────────────────
 #include "TitleSelection.inc"
+static void muse_backfill_selected_title(NSString *url, NSString *title) {
+    [gLock lock];
+    MuseCandidate *candidate = gSeen[url];
+    BOOL needsTitle = candidate && (!candidate.titleSource.length ||
+        [candidate.titleSource isEqualToString:@"Flutter 点击节点"]);
+    [gLock unlock];
+    if (needsTitle) add_candidate(url, title, nil, @"Flutter 点击节点");
+}
 #include "FlutterTitleHooks.inc"
 
 static BOOL muse_enable_flutter_semantics_controller(UIViewController *controller, NSUInteger depth) {

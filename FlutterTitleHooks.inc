@@ -13,21 +13,47 @@ static NSTimeInterval gFlutterTitleTouchTime;
 static CGFloat gFlutterTitleTouchDistance;
 static NSString *gFlutterTouchTitle;
 static NSString *gFlutterTouchNode;
+static NSString *gFlutterTouchPreviousMedia;
+static NSTimeInterval gFlutterTouchBeganAt;
+static NSString *gFlutterLastObservedURL;
+
+static void muse_title_event(NSString *message) {
+    if (!gFlutterTitleEvents) gFlutterTitleEvents = [NSMutableArray array];
+    [gFlutterTitleEvents addObject:[NSString stringWithFormat:@"%.2f %@", NSProcessInfo.processInfo.systemUptime, message]];
+    while (gFlutterTitleEvents.count > 8) [gFlutterTitleEvents removeObjectAtIndex:0];
+    mlog(@"标题配对 %@", message);
+}
 
 static NSString *muse_title_for_current_media(NSString *url) {
     if (!gFlutterTitleSelection) gFlutterTitleSelection = [MuseTitleSelection new];
-    return [gFlutterTitleSelection titleForMedia:url at:NSProcessInfo.processInfo.systemUptime];
+    NSString *before = gFlutterTitleSelection.boundMedia;
+    NSString *previous = gFlutterTitleSelection.lastMedia;
+    NSString *title = [gFlutterTitleSelection titleForMedia:url at:NSProcessInfo.processInfo.systemUptime];
+    gFlutterLastObservedURL = url;
+    if (![previous isEqualToString:gFlutterTitleSelection.lastMedia] ||
+        (gFlutterTitleSelection.boundMedia && ![before isEqualToString:gFlutterTitleSelection.boundMedia]))
+        muse_title_event([NSString stringWithFormat:@"地址 %@ → %@", [NSURLComponents componentsWithString:url].path.lastPathComponent,
+                          title ?: @"等待点击标题"]);
+    return title;
 }
 
-static void muse_commit_flutter_title(NSString *title, NSString *node) {
-    NSTimeInterval selectedAt = NSProcessInfo.processInfo.systemUptime;
+static void muse_commit_flutter_title(NSString *title, NSString *node, NSTimeInterval beganAt, NSString *previousMedia) {
     dispatch_async(gMediaCaptureQueue, ^{
         if (!gFlutterTitleSelection) gFlutterTitleSelection = [MuseTitleSelection new];
-        [gFlutterTitleSelection selectTitle:title node:node at:selectedAt];
+        if (!title.length) {
+            muse_title_event(@"控件或无标题点击：保留视频标题");
+            return;
+        }
+        [gFlutterTitleSelection selectTitle:title node:node at:beganAt previousMedia:previousMedia];
         gFlutterSelectedTitle = title;
         gFlutterSelectedNode = node;
-        if (title) atomic_fetch_add(&gFlutterSelectedTitles, 1);
-        mlog(@"点击节点 %@，标题 %@", node ?: @"未命中", title ?: @"无明确视频标题");
+        atomic_fetch_add(&gFlutterSelectedTitles, 1);
+        muse_title_event([NSString stringWithFormat:@"选中节点 %@：%@", node ?: @"无", title]);
+        NSString *bound = gFlutterTitleSelection.boundMedia;
+        if (bound && [bound isEqualToString:muse_title_media_key(gFlutterLastObservedURL)]) {
+            muse_backfill_selected_title(gFlutterLastObservedURL, title);
+            muse_title_event(@"播放地址先到：已补回本次点击标题");
+        }
     });
 }
 
@@ -81,10 +107,85 @@ static NSString *muse_flutter_node_id(id node) {
     return [NSString stringWithFormat:@"%d", ((int32_t (*)(id, SEL))objc_msgSend)(node, uid)];
 }
 
+static id muse_semantic_root(id object) {
+    NSMutableSet *visited = [NSMutableSet set];
+    for (NSUInteger depth = 0; object && depth < 64; depth++) {
+        NSValue *key = [NSValue valueWithNonretainedObject:object];
+        if ([visited containsObject:key]) return nil;
+        [visited addObject:key];
+        id parent = muse_object_property(object, NSSelectorFromString(@"parent"));
+        if (!parent) return object;
+        object = parent;
+    }
+    return nil;
+}
+
+static NSString *muse_flutter_title_for_touch(UIViewController *controller, UITouch *touch, id hit, NSString **nodeID) {
+    NSString *title = muse_title_at_semantic_hit(hit);
+    if (title) { if (nodeID) *nodeID = muse_flutter_node_id(hit); return title; }
+
+    // Flutter may flatten a card's image and title into sibling nodes of the
+    // list. Use the app's own semantic rectangles to find only the touched
+    // text/card or the title immediately below that image, within its column.
+    UIView *view = controller.viewIfLoaded;
+    CGPoint local = [touch locationInView:view];
+    CGPoint point = UIAccessibilityConvertFrameToScreenCoordinates(CGRectMake(local.x, local.y, 0, 0), view).origin;
+    NSMutableArray *nodes = [NSMutableArray array];
+    NSMutableSet<NSString *> *directTitles = [NSMutableSet set];
+    NSString *directNode = nil;
+    CGRect imageFrame = CGRectNull;
+    CGFloat imageArea = CGFLOAT_MAX;
+    id imageRoot = nil;
+    for (id object in gFlutterSemanticObjects.allObjects) {
+        id root = muse_semantic_root(object);
+        if (!root || !muse_semantic_root_belongs_to_view(root, view) ||
+            ![object respondsToSelector:NSSelectorFromString(@"accessibilityFrame")]) continue;
+        CGRect frame = [object accessibilityFrame];
+        if (CGRectIsEmpty(frame) || CGRectIsNull(frame) || CGRectIsInfinite(frame)) continue;
+        [nodes addObject:object];
+        NSString *label = muse_capture_semantic_title(muse_object_property(object, NSSelectorFromString(@"accessibilityLabel")));
+        if (label && CGRectContainsPoint(frame, point)) {
+            [directTitles addObject:label];
+            directNode = muse_flutter_node_id(object);
+        }
+        if (!label && object != root && CGRectContainsPoint(frame, point) &&
+            frame.size.width >= 60 && frame.size.height >= 50 && frame.size.width <= 600 && frame.size.height <= 480 &&
+            frame.size.width * frame.size.height < imageArea) {
+            imageFrame = frame;
+            imageArea = frame.size.width * frame.size.height;
+            imageRoot = root;
+        }
+    }
+    if (directTitles.count > 1) return nil;
+    if (directTitles.count == 1) { if (nodeID) *nodeID = directNode; return directTitles.anyObject; }
+    if (CGRectIsNull(imageFrame)) return nil;
+    NSMutableSet<NSString *> *belowTitles = [NSMutableSet set];
+    NSString *belowNode = nil;
+    for (id object in nodes) {
+        if (muse_semantic_root(object) != imageRoot) continue;
+        NSString *label = muse_capture_semantic_title(muse_object_property(object, NSSelectorFromString(@"accessibilityLabel")));
+        if (!label) continue;
+        CGRect frame = [object accessibilityFrame];
+        CGFloat gap = CGRectGetMinY(frame) - CGRectGetMaxY(imageFrame);
+        CGFloat overlap = MIN(CGRectGetMaxX(frame), CGRectGetMaxX(imageFrame)) - MAX(CGRectGetMinX(frame), CGRectGetMinX(imageFrame));
+        if (gap >= -2 && gap <= 36 && frame.size.height <= 100 &&
+            overlap >= MIN(frame.size.width, imageFrame.size.width) * 0.8 &&
+            fabs(CGRectGetMidX(frame) - CGRectGetMidX(imageFrame)) <= imageFrame.size.width * 0.25) {
+            [belowTitles addObject:label];
+            belowNode = muse_flutter_node_id(object);
+        }
+    }
+    if (belowTitles.count != 1) return nil;
+    if (nodeID) *nodeID = belowNode;
+    return belowTitles.anyObject;
+}
+
 static void muse_clear_flutter_touch(void) {
     gFlutterTitleTouch = nil;
     gFlutterTouchTitle = nil;
     gFlutterTouchNode = nil;
+    gFlutterTouchPreviousMedia = nil;
+    gFlutterTouchBeganAt = 0;
     gFlutterTitleTouchDistance = 0;
 }
 
@@ -95,8 +196,16 @@ static void muse_flutter_touches_began(id object, SEL selector, NSSet<UITouch *>
             UITouch *touch = touches.anyObject;
             id node = muse_flutter_node_at_touch(object, touch);
             // Freeze the title at touch-down, before Flutter can replace the route.
-            gFlutterTouchTitle = muse_title_at_semantic_hit(node);
-            gFlutterTouchNode = muse_flutter_node_id(node);
+            NSString *selectedNode = nil;
+            gFlutterTouchTitle = muse_flutter_title_for_touch(object, touch, node, &selectedNode);
+            gFlutterTouchNode = selectedNode ?: muse_flutter_node_id(node);
+            gFlutterTouchBeganAt = NSProcessInfo.processInfo.systemUptime;
+            __block NSString *previousMedia = nil;
+            dispatch_sync(gMediaCaptureQueue, ^{ previousMedia = gFlutterTitleSelection.lastMedia; });
+            gFlutterTouchPreviousMedia = previousMedia;
+            NSString *summary = [NSString stringWithFormat:@"%@ 节点 %@：%@", NSStringFromClass([node class]) ?: @"无节点",
+                                 gFlutterTouchNode ?: @"无", gFlutterTouchTitle ?: @"没有卡片标题"];
+            dispatch_async(gMediaCaptureQueue, ^{ gFlutterLastHit = summary; });
             gFlutterTitleTouch = touch;
             gFlutterTitleTouchStart = [touch locationInView:nil];
             gFlutterTitleTouchTime = touch.timestamp;
@@ -127,7 +236,7 @@ static void muse_flutter_touches_ended(id object, SEL selector, NSSet<UITouch *>
         if (touch && [touches containsObject:touch]) {
             muse_update_flutter_touch_distance(touch);
             if (muse_title_is_tap(gFlutterTitleTouchDistance, touch.timestamp - gFlutterTitleTouchTime))
-                muse_commit_flutter_title(gFlutterTouchTitle, gFlutterTouchNode);
+                muse_commit_flutter_title(gFlutterTouchTitle, gFlutterTouchNode, gFlutterTouchBeganAt, gFlutterTouchPreviousMedia);
         }
     } @catch (__unused NSException *exception) {}
     muse_clear_flutter_touch();
@@ -140,7 +249,14 @@ static void muse_flutter_touches_cancelled(id object, SEL selector, NSSet<UITouc
 }
 
 static BOOL muse_flutter_semantics_activate(id object, SEL selector) {
-    @try { if (gReady) muse_commit_flutter_title(muse_title_at_semantic_hit(object), muse_flutter_node_id(object)); }
+    @try {
+        if (gReady) {
+            NSTimeInterval beganAt = NSProcessInfo.processInfo.systemUptime;
+            __block NSString *previousMedia = nil;
+            dispatch_sync(gMediaCaptureQueue, ^{ previousMedia = gFlutterTitleSelection.lastMedia; });
+            muse_commit_flutter_title(muse_title_at_semantic_hit(object), muse_flutter_node_id(object), beganAt, previousMedia);
+        }
+    }
     @catch (__unused NSException *exception) {}
     return ((BOOL (*)(id, SEL))gFlutterActivateOriginal)(object, selector);
 }

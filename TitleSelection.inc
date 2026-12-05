@@ -44,9 +44,11 @@ static BOOL muse_title_is_tap(double maximumDistance, NSTimeInterval duration) {
 @property (nonatomic, copy) NSString *excludedMedia;
 @property (nonatomic, copy) NSString *boundMedia;
 @property (nonatomic, copy) NSString *lastMedia;
+@property (nonatomic, assign) NSTimeInterval lastMediaChangedAt;
 @property (nonatomic, assign) NSTimeInterval selectedAt;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSString *> *titles;
 - (void)selectTitle:(NSString *)title node:(NSString *)node at:(NSTimeInterval)now;
+- (void)selectTitle:(NSString *)title node:(NSString *)node at:(NSTimeInterval)beganAt previousMedia:(NSString *)previousMedia;
 - (NSString *)titleForMedia:(NSString *)url at:(NSTimeInterval)now;
 @end
 
@@ -80,16 +82,31 @@ static NSString *muse_title_media_key(NSString *url) {
     return self;
 }
 - (void)selectTitle:(NSString *)title node:(NSString *)node at:(NSTimeInterval)now {
-    self.pendingTitle = muse_capture_semantic_title(title);
-    self.pendingNode = self.pendingTitle ? node : nil;
-    self.selectedAt = now;
-    self.excludedMedia = self.lastMedia;
+    [self selectTitle:title node:node at:now previousMedia:self.lastMedia];
+}
+- (void)selectTitle:(NSString *)title node:(NSString *)node at:(NSTimeInterval)beganAt previousMedia:(NSString *)previousMedia {
+    NSString *validTitle = muse_capture_semantic_title(title);
+    // Playback controls, empty hit results and opening the overlay must not
+    // erase a video selection that is still waiting for its player source.
+    if (!validTitle) return;
+    self.pendingTitle = validTitle;
+    self.pendingNode = node;
+    self.selectedAt = beganAt;
+    self.excludedMedia = previousMedia;
     self.boundMedia = nil;
+    // Flutter can create the player on pointer-down, before UIKit touch-up.
+    // Only backfill a resource that changed during this exact gesture.
+    if (self.lastMedia && ![self.lastMedia isEqualToString:previousMedia] &&
+        self.lastMediaChangedAt >= beganAt && self.lastMediaChangedAt - beganAt <= 20.0)
+        [self titleForMedia:self.lastMedia at:self.lastMediaChangedAt];
 }
 - (NSString *)titleForMedia:(NSString *)url at:(NSTimeInterval)now {
     NSString *key = muse_title_media_key(url);
     if (!key) return nil;
-    self.lastMedia = key;
+    if (![self.lastMedia isEqualToString:key]) {
+        self.lastMedia = key;
+        self.lastMediaChangedAt = now;
+    }
     if (self.pendingTitle.length && now >= self.selectedAt && now - self.selectedAt <= 20.0 &&
         ![key isEqualToString:self.excludedMedia] &&
         (!self.boundMedia || [key isEqualToString:self.boundMedia])) {
