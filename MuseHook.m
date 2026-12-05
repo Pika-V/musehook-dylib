@@ -13,6 +13,7 @@
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
+#include <TargetConditionals.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
 
@@ -2274,11 +2275,14 @@ static IMP gFlutterSemanticsSetNodeOriginal;
 static _Atomic(BOOL) gFlutterSemanticsHookInstalled;
 static _Atomic(BOOL) gFlutterSemanticsEnabled;
 static _Atomic(NSUInteger) gFlutterSemanticsTitlesCaptured;
+static _Atomic(NSUInteger) gFlutterSelectedTitles;
+static _Atomic(BOOL) gFlutterTouchHooksInstalled;
 // These fields are owned by gMediaCaptureQueue.
-static NSString *gFlutterLastSemanticTitle;
-static NSDate *gFlutterLastSemanticTitleTime;
-static NSString *gLastMediaURL;
-static NSDate *gLastMediaURLTime;
+static NSString *gFlutterSelectedTitle;
+static NSString *gFlutterSelectedNode;
+#if TARGET_OS_IPHONE
+static NSString *muse_title_for_current_media(NSString *url);
+#endif
 
 static void muse_record_player_call(NSString *event) {
     atomic_fetch_add(&gMediaCallsObserved, 1);
@@ -2332,17 +2336,16 @@ static void muse_record_media(id value, NSString *title, NSDictionary *headers, 
         @autoreleasepool {
             gMediaLastEvent = origin;
             gMediaLastAddress = [NSString stringWithFormat:@"%@%@", parts.host, parts.percentEncodedPath ?: @""];
-            NSDate *now = [NSDate date];
             NSString *matchedTitle = capturedTitle;
             NSString *matchedSource = muse_display_title(capturedTitle) ? origin : nil;
-            if (!matchedTitle && gFlutterLastSemanticTitle && gFlutterLastSemanticTitleTime &&
-                [now timeIntervalSinceDate:gFlutterLastSemanticTitleTime] <= 3.0) {
-                matchedTitle = gFlutterLastSemanticTitle;
-                matchedSource = @"Flutter 语义树";
+#if TARGET_OS_IPHONE
+            NSString *selectedTitle = muse_title_for_current_media(capturedURL);
+            if (!matchedTitle && selectedTitle.length) {
+                matchedTitle = selectedTitle;
+                matchedSource = @"Flutter 点击节点";
             }
+#endif
             add_candidate(capturedURL, matchedTitle, capturedHeaders, matchedSource);
-            gLastMediaURL = capturedURL;
-            gLastMediaURLTime = now;
         }
     });
 }
@@ -2506,10 +2509,14 @@ static void muse_media_capture_start(void) {
 static NSString *muse_diagnostic_report(void) {
     __block NSString *event = nil;
     __block NSString *address = nil;
+    __block NSString *selectedTitle = nil;
+    __block NSString *selectedNode = nil;
     if (gMediaCaptureQueue) {
         dispatch_sync(gMediaCaptureQueue, ^{
             event = gMediaLastEvent;
             address = gMediaLastAddress;
+            selectedTitle = gFlutterSelectedTitle;
+            selectedNode = gFlutterSelectedNode;
         });
     }
     NSString *logPath = gLogPath ?: [out_dir() stringByAppendingPathComponent:@"hook.log"];
@@ -2517,10 +2524,13 @@ static NSString *muse_diagnostic_report(void) {
         atomic_load(&gFlutterSemanticsHookInstalled) ? @"已安装" : @"未安装",
         atomic_load(&gFlutterSemanticsEnabled) ? @"已启用" : @"等待页面"];
     NSString *report = [NSString stringWithFormat:
-        @"MuseHook 标题直读版 2026.12.05\n播放器观察点 %lu/5\nFlutter语义 %@\n语义标题捕获 %lu\n播放器调用 %lu\n播放地址 %lu\n最近入口 %@\n最近地址 %@\n应用数据抓取 %@\n日志 %@",
+        @"MuseHook 点击标题配对版 2026.12.05-r2\n播放器观察点 %lu/5\nFlutter语义 %@\n语义标题捕获 %lu\n点击观察 %@，命中 %lu\n点击标题 %@\n点击节点 %@\n播放器调用 %lu\n播放地址 %lu\n最近入口 %@\n最近地址 %@\n应用数据抓取 %@\n日志 %@",
         (unsigned long)atomic_load(&gMediaHooksInstalled),
         semanticsStatus,
         (unsigned long)atomic_load(&gFlutterSemanticsTitlesCaptured),
+        atomic_load(&gFlutterTouchHooksInstalled) ? @"已安装" : @"未安装",
+        (unsigned long)atomic_load(&gFlutterSelectedTitles),
+        selectedTitle ?: @"尚未点中视频", selectedNode ?: @"无",
         (unsigned long)atomic_load(&gMediaCallsObserved),
         (unsigned long)atomic_load(&gMediaURLsObserved),
         event ?: @"等待播放", address ?: @"等待播放", muse_capture_network_report(), logPath];
@@ -2529,74 +2539,8 @@ static NSString *muse_diagnostic_report(void) {
 }
 
 // ───────────────────────── 入口 ─────────────────────────
-static void muse_pair_flutter_semantic_title(NSString *rawTitle) {
-    NSString *title = muse_capture_semantic_title(rawTitle);
-    if (!title || !gReady || !gMediaCaptureQueue) return;
-    NSString *capturedTitle = [title copy];
-    dispatch_async(gMediaCaptureQueue, ^{
-        @autoreleasepool {
-            NSDate *now = [NSDate date];
-            atomic_fetch_add(&gFlutterSemanticsTitlesCaptured, 1);
-            NSString *selectedTitle = capturedTitle;
-            if (gFlutterLastSemanticTitle && gFlutterLastSemanticTitleTime &&
-                [now timeIntervalSinceDate:gFlutterLastSemanticTitleTime] <= 2.0 &&
-                muse_capture_semantic_title_score(gFlutterLastSemanticTitle) >=
-                    muse_capture_semantic_title_score(capturedTitle)) {
-                selectedTitle = gFlutterLastSemanticTitle;
-            } else {
-                gFlutterLastSemanticTitle = selectedTitle;
-                gFlutterLastSemanticTitleTime = now;
-            }
-            if (!gLastMediaURL.length || !gLastMediaURLTime ||
-                [now timeIntervalSinceDate:gLastMediaURLTime] > 20.0) return;
-            MuseCandidate *candidate = gSeen[gLastMediaURL];
-            if (!candidate || (candidate.titleSource.length &&
-                ![candidate.titleSource isEqualToString:@"Flutter 语义树"])) return;
-            if (candidate.titleSource.length &&
-                muse_capture_semantic_title_score(candidate.title) >=
-                    muse_capture_semantic_title_score(selectedTitle)) return;
-            NSString *stem = muse_video_basename(candidate.url);
-            if (stem && [[stem lowercaseString] isEqualToString:[selectedTitle.stringByDeletingPathExtension lowercaseString]])
-                return;
-            add_candidate(gLastMediaURL, selectedTitle, nil, @"Flutter 语义树");
-        }
-    });
-}
-
-static void muse_flutter_semantics_set_node(id object, SEL selector, const void *node) {
-    ((void (*)(id, SEL, const void *))gFlutterSemanticsSetNodeOriginal)(object, selector, node);
-    @try {
-        NSString *label = muse_object_property(object, NSSelectorFromString(@"accessibilityLabel"));
-        muse_pair_flutter_semantic_title(label);
-    } @catch (__unused NSException *exception) {}
-}
-
-static BOOL muse_install_flutter_semantics_hook(void) {
-    if (gFlutterSemanticsSetNodeOriginal) return YES;
-    Class cls = NSClassFromString(@"FlutterSemanticsObject");
-    SEL selector = NSSelectorFromString(@"setSemanticsNode:");
-    Method method = class_getInstanceMethod(cls, selector);
-    if (!method || method_getNumberOfArguments(method) != 3) return NO;
-    char *returnType = method_copyReturnType(method);
-    BOOL valid = returnType && returnType[0] == 'v';
-    free(returnType);
-    char *nodeType = method_copyArgumentType(method, 2);
-    valid = valid && nodeType && strchr(nodeType, '^') != NULL;
-    free(nodeType);
-    if (!valid) return NO;
-    gFlutterSemanticsSetNodeOriginal = method_getImplementation(method);
-    class_replaceMethod(cls, selector, (IMP)muse_flutter_semantics_set_node, method_getTypeEncoding(method));
-    atomic_store(&gFlutterSemanticsHookInstalled, YES);
-    mlog(@"Flutter 语义树读取入口已安装");
-    return YES;
-}
-
-static void muse_retry_flutter_semantics_hook(NSUInteger retry) {
-    if (muse_install_flutter_semantics_hook() || retry >= 10) return;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-        muse_retry_flutter_semantics_hook(retry + 1);
-    });
-}
+#include "TitleSelection.inc"
+#include "FlutterTitleHooks.inc"
 
 static BOOL muse_enable_flutter_semantics_controller(UIViewController *controller, NSUInteger depth) {
     if (!controller || depth > 16) return NO;

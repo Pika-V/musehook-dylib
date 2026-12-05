@@ -211,21 +211,6 @@ static NSString *muse_capture_semantic_title(NSString *text) {
     return value;
 }
 
-static NSUInteger muse_capture_semantic_title_score(NSString *text) {
-    NSString *title = muse_capture_semantic_title(text);
-    if (!title) return 0;
-    NSUInteger cjk = 0;
-    for (NSUInteger index = 0; index < title.length; index++) {
-        unichar ch = [title characterAtIndex:index];
-        if ((ch >= 0x3400 && ch <= 0x4DBF) || (ch >= 0x4E00 && ch <= 0x9FFF) ||
-            (ch >= 0xF900 && ch <= 0xFAFF) || (ch >= 0x3040 && ch <= 0x30FF)) cjk++;
-    }
-    NSUInteger score = MIN(cjk, (NSUInteger)12) * 10 + MIN(title.length, (NSUInteger)40);
-    if (([title containsString:@"["] && [title containsString:@"]"]) ||
-        ([title containsString:@"【"] && [title containsString:@"】"])) score += 80;
-    return score;
-}
-
 static NSString *muse_capture_decode_json_string(NSString *token) {
     id decoded = [NSJSONSerialization JSONObjectWithData:[token dataUsingEncoding:NSUTF8StringEncoding]
                                                 options:NSJSONReadingFragmentsAllowed error:NULL];

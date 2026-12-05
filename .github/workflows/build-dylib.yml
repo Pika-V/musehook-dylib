@@ -24,6 +24,9 @@ jobs:
           xcrun clang -fobjc-arc -framework Foundation -lz -I "$GITHUB_WORKSPACE" \
             tests/CaptureParserTests.m -o "$TEST_DIR/capture-parser-tests"
           "$TEST_DIR/capture-parser-tests"
+          xcrun clang -fobjc-arc -framework Foundation -framework CoreGraphics -lz -I "$GITHUB_WORKSPACE" \
+            tests/FlutterTitleHookTests.m -o "$TEST_DIR/flutter-title-hook-tests"
+          "$TEST_DIR/flutter-title-hook-tests"
           xcrun clang -fobjc-arc -dynamiclib -framework Foundation -lz -I "$GITHUB_WORKSPACE" \
             tests/CaptureHookTestLibrary.m -o "$TEST_DIR/capture-hook-tests.dylib"
           xcrun clang tests/CaptureHookTest.c -o "$TEST_DIR/capture-hook-tests"

@@ -3,6 +3,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <zlib.h>
+#include <objc/runtime.h>
+#include <objc/message.h>
 
 static NSMutableArray<NSDictionary *> *testCandidates;
 static NSMutableSet<NSString *> *testSeen;
@@ -29,6 +31,28 @@ static void mlog(NSString *format, ...) {
 }
 
 #include "CaptureParser.inc"
+
+static id muse_object_property(id object, SEL selector) {
+    if (!object || ![object respondsToSelector:selector]) return nil;
+    return ((id (*)(id, SEL))objc_msgSend)(object, selector);
+}
+#include "TitleSelection.inc"
+
+@interface TestSemanticNode : NSObject
+@property (nonatomic, copy) NSString *accessibilityLabel;
+@property (nonatomic, copy) NSArray *children;
+@property (nonatomic, weak) TestSemanticNode *parent;
+@end
+@implementation TestSemanticNode
+@end
+
+static TestSemanticNode *test_semantic_node(NSString *label, NSArray<TestSemanticNode *> *children) {
+    TestSemanticNode *node = [TestSemanticNode new];
+    node.accessibilityLabel = label;
+    node.children = children ?: @[];
+    for (TestSemanticNode *child in node.children) child.parent = node;
+    return node;
+}
 
 static void test_require(BOOL condition, NSString *message) {
     if (!condition) {
@@ -180,18 +204,60 @@ static void test_direct_mp4_and_flutter_title_fields(void) {
 static void test_flutter_semantics_title(void) {
     test_reset();
     NSString *url = @"https://46e9nz.example/one/original/LXT/MIDV-530-LXT.mp4";
-    NSString *title = @"[LTX]新有菜 黑丝封神之作";
-    test_require([muse_capture_semantic_title(title) isEqualToString:title], @"Flutter semantics title is read as app text");
-    test_require(muse_capture_semantic_title_score(title) >
-                 muse_capture_semantic_title_score(@"播放列表中有很多其他内容以及视频相关的推荐片段"),
-                 @"tagged video title is preferred to surrounding page copy");
-    test_require(muse_capture_semantic_title(@"播放按钮") == nil, @"player controls are not titles");
-    test_require(muse_capture_semantic_title(@"MIDV-530-LXT.mp4") == nil, @"filename is not used as a semantic title");
-    add_candidate(url, nil, nil, nil);
-    add_candidate(url, muse_capture_semantic_title(title), nil, @"Flutter 语义树");
-    test_require(testCandidates.count == 1, @"Flutter semantic title updates existing player URL");
-    test_require([test_candidate(url)[@"title"] isEqualToString:title], @"semantic title is retained for download naming");
-    test_require([test_candidate(url)[@"titleSource"] isEqualToString:@"Flutter 语义树"], @"semantic source is diagnosed");
+    NSString *firstTitle = @"桥本有菜[LTX]SNIS-632 新人NO.1STYLE 桥本有菜AV出道";
+    NSString *clickedTitle = @"[LTX]新有菜 黑丝封神之作";
+    TestSemanticNode *firstText = test_semantic_node(firstTitle, nil);
+    TestSemanticNode *firstCard = test_semantic_node(firstTitle, @[firstText]);
+    TestSemanticNode *clickedImage = test_semantic_node(nil, nil);
+    TestSemanticNode *clickedText = test_semantic_node(clickedTitle, nil);
+    TestSemanticNode *clickedCard = test_semantic_node(nil, @[clickedImage, clickedText]);
+    TestSemanticNode *navigation = test_semantic_node(@"返回", nil);
+    TestSemanticNode *page = test_semantic_node(nil, @[firstCard, clickedCard, navigation]);
+    test_require([muse_title_at_semantic_hit(clickedImage) isEqualToString:clickedTitle],
+                 @"tapping the second video image selects its own card, not the longer first title");
+    test_require([muse_title_at_semantic_hit(clickedText) isEqualToString:clickedTitle],
+                 @"tapping the actual title selects that video");
+    page.children = @[clickedCard, firstCard, navigation];
+    test_require([muse_title_at_semantic_hit(clickedImage) isEqualToString:clickedTitle],
+                 @"semantic traversal order never changes selected title");
+    test_require(muse_title_at_semantic_hit(navigation) == nil, @"navigation does not select a page title");
+    test_require(muse_title_at_semantic_hit(page) == nil, @"whole page cannot be treated as a selected card");
+    TestSemanticNode *ambiguous = test_semantic_node(nil, @[firstCard, clickedCard]);
+    ambiguous.parent = page;
+    test_require(muse_title_at_semantic_hit(ambiguous) == nil, @"multiple video titles are rejected, not ranked");
+    test_require(muse_capture_semantic_title(@"播放按钮") == nil, @"controls are not titles");
+    test_require(muse_capture_semantic_title(@"MIDV-530-LXT.mp4") == nil, @"media filename is not a title");
+    test_require(muse_title_is_tap(3, 0.2) && !muse_title_is_tap(25, 0.2) &&
+                 !muse_title_is_tap(0, 2.0), @"scrolls and long presses do not select a video");
+
+    MuseTitleSelection *selection = [MuseTitleSelection new];
+    [selection selectTitle:muse_title_at_semantic_hit(clickedImage) node:@"second" at:100];
+    NSString *matched = [selection titleForMedia:url at:101];
+    test_require([matched isEqualToString:clickedTitle], @"clicked title binds to the next player source");
+    firstText.accessibilityLabel = @"[LTX]刷新列表后的另一个更长标题 仍然不是当前视频";
+    test_require([[selection titleForMedia:url at:102] isEqualToString:clickedTitle],
+                 @"unrelated list refresh cannot overwrite the current video title");
+    NSString *otherURL = @"https://cdn.example/other.mp4";
+    test_require([selection titleForMedia:otherURL at:103] == nil,
+                 @"one tap cannot label a second unrelated player source");
+    test_require([[selection titleForMedia:url at:104] isEqualToString:clickedTitle], @"repeated play keeps its binding");
+    [selection selectTitle:@"[LTX]第三条被点击的视频" node:@"third" at:105];
+    test_require([[selection titleForMedia:url at:106] isEqualToString:clickedTitle],
+                 @"late calls from the previous player keep the previous title");
+    test_require([[selection titleForMedia:otherURL at:107] isEqualToString:@"[LTX]第三条被点击的视频"],
+                 @"next clicked video gets its own title");
+    [selection selectTitle:clickedTitle node:@"stale" at:200];
+    test_require([selection titleForMedia:@"https://cdn.example/late.mp4" at:221] == nil,
+                 @"expired tap cannot label a later video");
+    [selection selectTitle:nil node:nil at:300];
+    test_require([selection titleForMedia:@"https://cdn.example/unselected.mp4" at:301] == nil,
+                 @"an unmatched tap clears pending selection");
+    test_require(![muse_title_media_key(@"http://localhost:6006/parse?topicId=1")
+                  isEqualToString:muse_title_media_key(@"http://localhost:6006/parse?topicId=2")],
+                 @"different loopback videos remain distinct");
+    add_candidate(url, matched, nil, @"Flutter 点击节点");
+    test_require([test_candidate(url)[@"title"] isEqualToString:clickedTitle], @"selected video title reaches downloader");
+    printf("PASS: clicked second video, reordered nodes, image hit, ambiguous lists, scrolling, stale taps and player switches\n");
 }
 
 static void test_chunked_split_url(void) {
@@ -330,7 +396,7 @@ int main(void) {
         test_request_fragment_and_redirect();
         test_binary_and_memory_bounds();
         test_reset();
-        printf("capture parser tests passed (11 groups)\n");
+        printf("capture parser tests passed (12 groups)\n");
     }
     return 0;
 }

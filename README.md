@@ -46,9 +46,9 @@
 | FSPlayer 的 `prepareToPlay` / `play` | 记录 FSPlayer 使用的播放地址 |
 | AVURLAsset / AVPlayer | 记录 AVFoundation 数据源地址 |
 | Flutter 应用的 HTTP JSON 响应 | 配对同一数据对象里的 video_title / video_name 和播放 URL；补全 AVPlayer 入口没带的标题 |
-| Flutter 原生语义树 | 读取 Flutter 直接提供的 accessibilityLabel 文本，并和最近的播放器地址配对 |
+| Flutter 原生语义树与点击事件 | 由 Flutter 自己的命中查询找到被点击节点，只读取该视频卡片内的标题，与本次点击后的播放地址配对 |
 
-标题从 Flutter 传入播放器的数据、应用自己的 HTTP JSON 响应或 Flutter 原生语义树中读取；不读取屏幕像素，也不做 OCR。语义树启用后，诊断会显示 hook 状态、语义标题计数和标题来源；HTTP 响应只在本机解析，用来匹配标题与视频 URL。
+标题从 Flutter 传入播放器的数据、应用自己的 HTTP JSON 响应或 Flutter 原生语义树中读取；不读取屏幕像素，也不做 OCR。2026.12.05-r2 移除了整页标题打分和“最近文本”配对：在实际点击的视频卡片中找唯一标题，滑动、长按、整页刷新不选择标题；同一点击不命名其他视频。诊断显示点击观察状态、点击标题、节点 ID 和标题来源，便于核对实际选中的条目。HTTP 响应只在本机解析，用来匹配标题与视频 URL。
 
 命中后**只入队，不下载**。你在列表里点「下载选中」时，才走真正下载流程：
 
