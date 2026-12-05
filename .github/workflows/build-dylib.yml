@@ -889,7 +889,10 @@ jobs:
           target = Path(os.environ["RUNNER_TEMP"]) / "musehook-player-tests"
           target.mkdir(parents=True, exist_ok=True)
           (target / "player-capture.inc").write_text(source[player_start:bootstrap_start], encoding="utf-8")
-          (target / "download-core.inc").write_text(source[download_start:ui_start], encoding="utf-8")
+          download_core = source[download_start:ui_start]
+            download_core = download_core.replace('#include "CaptureParser.inc"', '')
+            download_core = download_core.replace('#include "CaptureHooks.inc"', '')
+            (target / "download-core.inc").write_text(download_core, encoding="utf-8")
           (target / "one-check-core.inc").write_text(source[one_start:candidate_start], encoding="utf-8")
           (target / "player-capture-tests.m").write_text(player_test, encoding="utf-8")
           (target / "download-core-tests.m").write_text(download_test, encoding="utf-8")
