@@ -2297,102 +2297,6 @@ static id muse_object_property(id object, SEL selector) {
     return ((id (*)(id, SEL))objc_msgSend)(object, selector);
 }
 
-static void muse_pair_flutter_semantic_title(NSString *rawTitle) {
-    NSString *title = muse_capture_semantic_title(rawTitle);
-    if (!title || !gReady || !gMediaCaptureQueue) return;
-    NSString *capturedTitle = [title copy];
-    dispatch_async(gMediaCaptureQueue, ^{
-        @autoreleasepool {
-            NSDate *now = [NSDate date];
-            atomic_fetch_add(&gFlutterSemanticsTitlesCaptured, 1);
-            NSString *selectedTitle = capturedTitle;
-            if (gFlutterLastSemanticTitle && gFlutterLastSemanticTitleTime &&
-                [now timeIntervalSinceDate:gFlutterLastSemanticTitleTime] <= 2.0 &&
-                muse_capture_semantic_title_score(gFlutterLastSemanticTitle) >=
-                    muse_capture_semantic_title_score(capturedTitle)) {
-                selectedTitle = gFlutterLastSemanticTitle;
-            } else {
-                gFlutterLastSemanticTitle = selectedTitle;
-                gFlutterLastSemanticTitleTime = now;
-            }
-            if (!gLastMediaURL.length || !gLastMediaURLTime ||
-                [now timeIntervalSinceDate:gLastMediaURLTime] > 20.0) return;
-            MuseCandidate *candidate = gSeen[gLastMediaURL];
-            if (!candidate || (candidate.titleSource.length &&
-                ![candidate.titleSource isEqualToString:@"Flutter 语义树"])) return;
-            if (candidate.titleSource.length &&
-                muse_capture_semantic_title_score(candidate.title) >=
-                    muse_capture_semantic_title_score(selectedTitle)) return;
-            NSString *stem = muse_video_basename(candidate.url);
-            if (stem && [[stem lowercaseString] isEqualToString:[selectedTitle.stringByDeletingPathExtension lowercaseString]])
-                return;
-            add_candidate(gLastMediaURL, selectedTitle, nil, @"Flutter 语义树");
-        }
-    });
-}
-
-static void muse_flutter_semantics_set_node(id object, SEL selector, const void *node) {
-    ((void (*)(id, SEL, const void *))gFlutterSemanticsSetNodeOriginal)(object, selector, node);
-    @try {
-        NSString *label = muse_object_property(object, NSSelectorFromString(@"accessibilityLabel"));
-        muse_pair_flutter_semantic_title(label);
-    } @catch (__unused NSException *exception) {}
-}
-
-static BOOL muse_install_flutter_semantics_hook(void) {
-    if (gFlutterSemanticsSetNodeOriginal) return YES;
-    Class cls = NSClassFromString(@"FlutterSemanticsObject");
-    SEL selector = NSSelectorFromString(@"setSemanticsNode:");
-    Method method = class_getInstanceMethod(cls, selector);
-    if (!method || method_getNumberOfArguments(method) != 3) return NO;
-    char *returnType = method_copyReturnType(method);
-    BOOL valid = returnType && returnType[0] == 'v';
-    free(returnType);
-    char *nodeType = method_copyArgumentType(method, 2);
-    valid = valid && nodeType && strchr(nodeType, '^') != NULL;
-    free(nodeType);
-    if (!valid) return NO;
-    gFlutterSemanticsSetNodeOriginal = method_getImplementation(method);
-    class_replaceMethod(cls, selector, (IMP)muse_flutter_semantics_set_node, method_getTypeEncoding(method));
-    atomic_store(&gFlutterSemanticsHookInstalled, YES);
-    mlog(@"Flutter 语义树读取入口已安装");
-    return YES;
-}
-
-static void muse_retry_flutter_semantics_hook(NSUInteger retry) {
-    if (muse_install_flutter_semantics_hook() || retry >= 10) return;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-        muse_retry_flutter_semantics_hook(retry + 1);
-    });
-}
-
-static BOOL muse_enable_flutter_semantics_controller(UIViewController *controller, NSUInteger depth) {
-    if (!controller || depth > 16) return NO;
-    SEL ensureSelector = NSSelectorFromString(@"ensureSemanticsEnabled");
-    id engine = muse_object_property(controller, NSSelectorFromString(@"engine"));
-    if (engine && [engine respondsToSelector:ensureSelector]) {
-        ((void (*)(id, SEL))objc_msgSend)(engine, ensureSelector);
-        atomic_store(&gFlutterSemanticsEnabled, YES);
-        mlog(@"Flutter 语义节点已请求输出");
-        return YES;
-    }
-    for (UIViewController *child in controller.childViewControllers)
-        if (muse_enable_flutter_semantics_controller(child, depth + 1)) return YES;
-    if (muse_enable_flutter_semantics_controller(controller.presentedViewController, depth + 1)) return YES;
-    return NO;
-}
-
-static void muse_retry_enable_flutter_semantics(NSUInteger retry) {
-    if (atomic_load(&gFlutterSemanticsEnabled) || retry > 12) return;
-    UIApplication *application = UIApplication.sharedApplication;
-    for (UIWindow *window in application.windows) {
-        if (muse_enable_flutter_semantics_controller(window.rootViewController, 0)) return;
-    }
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-        muse_retry_enable_flutter_semantics(retry + 1);
-    });
-}
-
 static NSDictionary *muse_media_headers(id value) {
     if (![value isKindOfClass:[NSDictionary class]]) return nil;
     NSMutableDictionary *headers = [NSMutableDictionary dictionary];
@@ -2597,7 +2501,6 @@ static void muse_media_install_hooks(NSUInteger retry) {
 static void muse_media_capture_start(void) {
     gMediaCaptureQueue = dispatch_queue_create("MuseHook.media", DISPATCH_QUEUE_SERIAL);
     muse_media_install_hooks(0);
-    muse_retry_flutter_semantics_hook(0);
 }
 
 static NSString *muse_diagnostic_report(void) {
@@ -2626,6 +2529,102 @@ static NSString *muse_diagnostic_report(void) {
 }
 
 // ───────────────────────── 入口 ─────────────────────────
+static void muse_pair_flutter_semantic_title(NSString *rawTitle) {
+    NSString *title = muse_capture_semantic_title(rawTitle);
+    if (!title || !gReady || !gMediaCaptureQueue) return;
+    NSString *capturedTitle = [title copy];
+    dispatch_async(gMediaCaptureQueue, ^{
+        @autoreleasepool {
+            NSDate *now = [NSDate date];
+            atomic_fetch_add(&gFlutterSemanticsTitlesCaptured, 1);
+            NSString *selectedTitle = capturedTitle;
+            if (gFlutterLastSemanticTitle && gFlutterLastSemanticTitleTime &&
+                [now timeIntervalSinceDate:gFlutterLastSemanticTitleTime] <= 2.0 &&
+                muse_capture_semantic_title_score(gFlutterLastSemanticTitle) >=
+                    muse_capture_semantic_title_score(capturedTitle)) {
+                selectedTitle = gFlutterLastSemanticTitle;
+            } else {
+                gFlutterLastSemanticTitle = selectedTitle;
+                gFlutterLastSemanticTitleTime = now;
+            }
+            if (!gLastMediaURL.length || !gLastMediaURLTime ||
+                [now timeIntervalSinceDate:gLastMediaURLTime] > 20.0) return;
+            MuseCandidate *candidate = gSeen[gLastMediaURL];
+            if (!candidate || (candidate.titleSource.length &&
+                ![candidate.titleSource isEqualToString:@"Flutter 语义树"])) return;
+            if (candidate.titleSource.length &&
+                muse_capture_semantic_title_score(candidate.title) >=
+                    muse_capture_semantic_title_score(selectedTitle)) return;
+            NSString *stem = muse_video_basename(candidate.url);
+            if (stem && [[stem lowercaseString] isEqualToString:[selectedTitle.stringByDeletingPathExtension lowercaseString]])
+                return;
+            add_candidate(gLastMediaURL, selectedTitle, nil, @"Flutter 语义树");
+        }
+    });
+}
+
+static void muse_flutter_semantics_set_node(id object, SEL selector, const void *node) {
+    ((void (*)(id, SEL, const void *))gFlutterSemanticsSetNodeOriginal)(object, selector, node);
+    @try {
+        NSString *label = muse_object_property(object, NSSelectorFromString(@"accessibilityLabel"));
+        muse_pair_flutter_semantic_title(label);
+    } @catch (__unused NSException *exception) {}
+}
+
+static BOOL muse_install_flutter_semantics_hook(void) {
+    if (gFlutterSemanticsSetNodeOriginal) return YES;
+    Class cls = NSClassFromString(@"FlutterSemanticsObject");
+    SEL selector = NSSelectorFromString(@"setSemanticsNode:");
+    Method method = class_getInstanceMethod(cls, selector);
+    if (!method || method_getNumberOfArguments(method) != 3) return NO;
+    char *returnType = method_copyReturnType(method);
+    BOOL valid = returnType && returnType[0] == 'v';
+    free(returnType);
+    char *nodeType = method_copyArgumentType(method, 2);
+    valid = valid && nodeType && strchr(nodeType, '^') != NULL;
+    free(nodeType);
+    if (!valid) return NO;
+    gFlutterSemanticsSetNodeOriginal = method_getImplementation(method);
+    class_replaceMethod(cls, selector, (IMP)muse_flutter_semantics_set_node, method_getTypeEncoding(method));
+    atomic_store(&gFlutterSemanticsHookInstalled, YES);
+    mlog(@"Flutter 语义树读取入口已安装");
+    return YES;
+}
+
+static void muse_retry_flutter_semantics_hook(NSUInteger retry) {
+    if (muse_install_flutter_semantics_hook() || retry >= 10) return;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        muse_retry_flutter_semantics_hook(retry + 1);
+    });
+}
+
+static BOOL muse_enable_flutter_semantics_controller(UIViewController *controller, NSUInteger depth) {
+    if (!controller || depth > 16) return NO;
+    SEL ensureSelector = NSSelectorFromString(@"ensureSemanticsEnabled");
+    id engine = muse_object_property(controller, NSSelectorFromString(@"engine"));
+    if (engine && [engine respondsToSelector:ensureSelector]) {
+        ((void (*)(id, SEL))objc_msgSend)(engine, ensureSelector);
+        atomic_store(&gFlutterSemanticsEnabled, YES);
+        mlog(@"Flutter 语义节点已请求输出");
+        return YES;
+    }
+    for (UIViewController *child in controller.childViewControllers)
+        if (muse_enable_flutter_semantics_controller(child, depth + 1)) return YES;
+    if (muse_enable_flutter_semantics_controller(controller.presentedViewController, depth + 1)) return YES;
+    return NO;
+}
+
+static void muse_retry_enable_flutter_semantics(NSUInteger retry) {
+    if (atomic_load(&gFlutterSemanticsEnabled) || retry > 12) return;
+    UIApplication *application = UIApplication.sharedApplication;
+    for (UIWindow *window in application.windows) {
+        if (muse_enable_flutter_semantics_controller(window.rootViewController, 0)) return;
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        muse_retry_enable_flutter_semantics(retry + 1);
+    });
+}
+
 // constructor 里只做一件事：把初始化丢到主队列延后执行。
 // 不建对象、不碰文件、不碰 UIKit —— 上一版就是在这里崩的。
 static void muse_bootstrap(void) {
@@ -2641,6 +2640,7 @@ static void muse_bootstrap(void) {
         (void)out_dir();
         muse_media_capture_start();
         muse_capture_start();
+        muse_retry_flutter_semantics_hook(0);
         mlog(@"MuseHook 已注入（播放器与 Flutter 数据抓取版）· 输出: %@", out_dir());
         gReady = YES;
 
