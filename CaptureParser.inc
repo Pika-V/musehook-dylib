@@ -122,14 +122,14 @@ static BOOL muse_capture_valid_url(NSString *value) {
 static BOOL muse_capture_hls_url(NSString *value) {
     if (!muse_capture_valid_url(value)) return NO;
     NSURLComponents *parts = [NSURLComponents componentsWithString:value];
-    NSString *filename = [parts.path.lastPathComponent componentsSeparatedByString:@";"].firstObject;
+    NSString *filename = [parts.percentEncodedPath.lastPathComponent componentsSeparatedByString:@";"].firstObject;
     return [filename.pathExtension.lowercaseString isEqualToString:@"m3u8"];
 }
 
 static BOOL muse_capture_video_url(NSString *value) {
     if (!muse_capture_valid_url(value)) return NO;
     NSURLComponents *parts = [NSURLComponents componentsWithString:value];
-    NSString *filename = [parts.path.lastPathComponent componentsSeparatedByString:@";"].firstObject;
+    NSString *filename = [parts.percentEncodedPath.lastPathComponent componentsSeparatedByString:@";"].firstObject;
     NSString *extension = filename.pathExtension.lowercaseString;
     return [@[@"m3u8", @"mp4", @"m4v", @"mov", @"mkv", @"flv", @"webm"] containsObject:extension];
 }
@@ -152,7 +152,7 @@ static void muse_capture_url(NSString *value, NSString *title) {
     NSString *cleanTitle = title;
     if ([cleanTitle isKindOfClass:[NSString class]]) {
         cleanTitle = [cleanTitle stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-        if (!cleanTitle.length || [cleanTitle rangeOfString:@"^候选\s*[0-9]+$"
+        if (!cleanTitle.length || [cleanTitle rangeOfString:@"^候选\\s*[0-9]+$"
                                                       options:NSRegularExpressionSearch].location != NSNotFound)
             cleanTitle = nil;
     }
@@ -174,7 +174,7 @@ static NSString *muse_capture_json_title(NSDictionary *object) {
             id rawValue = object[rawKey];
             if (![rawValue isKindOfClass:[NSString class]]) continue;
             NSString *value = [(NSString *)rawValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-            if (value.length && [value rangeOfString:@"^候选\s*[0-9]+$"
+            if (value.length && [value rangeOfString:@"^候选\\s*[0-9]+$"
                                              options:NSRegularExpressionSearch].location == NSNotFound)
                 return value;
         }
