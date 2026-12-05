@@ -184,12 +184,27 @@ static NSString *muse_capture_json_title(NSDictionary *object) {
 
 // Read labels emitted by Flutter's native semantics tree. This is structured
 // text supplied by the app, not text inferred from pixels.
+static BOOL muse_semantic_control_label(NSString *text) {
+    if (![text isKindOfClass:NSString.class]) return NO;
+    NSString *value = [text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    value = [value stringByReplacingOccurrencesOfString:@"按钮" withString:@""];
+    static NSSet<NSString *> *controls;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        controls = [NSSet setWithArray:@[@"播放", @"暂停", @"返回", @"下载", @"收藏", @"分享",
+            @"全屏", @"清晰度", @"选集", @"下一集", @"上一集", @"下一条", @"上一条", @"倍速", @"弹幕",
+            @"搜索", @"取消", @"关闭", @"输入你想搜索的内容", @"请输入搜索内容", @"请输入关键词",
+            @"搜索你想看的视频", @"请输入你想搜索的内容", @"输入搜索内容"]];
+    });
+    return [controls containsObject:value];
+}
+
 static NSString *muse_capture_semantic_title(NSString *text) {
     if (![text isKindOfClass:[NSString class]]) return nil;
     NSString *value = [[text componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet]
                        componentsJoinedByString:@" "];
     value = [value stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-    if (value.length < 6 || value.length > 120 ||
+    if (muse_semantic_control_label(value) || value.length < 6 || value.length > 120 ||
         [value rangeOfString:@"://"].location != NSNotFound) return nil;
 
     NSUInteger cjk = 0;
@@ -200,14 +215,6 @@ static NSString *muse_capture_semantic_title(NSString *text) {
     }
     if (cjk < 4) return nil;
 
-    NSString *control = [value stringByReplacingOccurrencesOfString:@"按钮" withString:@""];
-    static NSSet<NSString *> *controls;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        controls = [NSSet setWithArray:@[@"播放", @"暂停", @"返回", @"下载", @"收藏", @"分享",
-                                         @"全屏", @"清晰度", @"选集", @"下一集", @"上一集", @"倍速", @"弹幕"]];
-    });
-    if ([controls containsObject:control]) return nil;
     return value;
 }
 

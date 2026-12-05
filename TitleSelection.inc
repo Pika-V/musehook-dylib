@@ -1,6 +1,28 @@
 // App-owned semantics objects only. A title is selected within the tapped
 // subtree; labels elsewhere on the page cannot affect this result.
+static NSString *muse_title_in_semantic_subtree(id scope) {
+    if (!scope) return nil;
+    NSMutableArray *pending = [NSMutableArray arrayWithObject:scope];
+    NSMutableSet<NSValue *> *visited = [NSMutableSet set];
+    NSMutableSet<NSString *> *titles = [NSMutableSet set];
+    while (pending.count) {
+        id node = pending.lastObject;
+        [pending removeLastObject];
+        NSValue *key = [NSValue valueWithNonretainedObject:node];
+        if ([visited containsObject:key]) continue;
+        [visited addObject:key];
+        if (visited.count > 128) return nil;
+        NSString *title = muse_capture_semantic_title(muse_object_property(node, NSSelectorFromString(@"accessibilityLabel")));
+        if (title) [titles addObject:title];
+        if (titles.count > 1) return nil;
+        id children = muse_object_property(node, NSSelectorFromString(@"children"));
+        if ([children isKindOfClass:NSArray.class]) [pending addObjectsFromArray:children];
+    }
+    return titles.count == 1 ? titles.anyObject : nil;
+}
+
 static NSString *muse_title_at_semantic_hit(id hit) {
+    if (muse_semantic_control_label(muse_object_property(hit, NSSelectorFromString(@"accessibilityLabel")))) return nil;
     id scope = hit;
     NSMutableSet<NSValue *> *ancestors = [NSMutableSet set];
     for (NSUInteger level = 0; scope && level < 16; level++) {

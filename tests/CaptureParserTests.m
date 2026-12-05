@@ -226,6 +226,11 @@ static void test_flutter_semantics_title(void) {
     ambiguous.parent = page;
     test_require(muse_title_at_semantic_hit(ambiguous) == nil, @"multiple video titles are rejected, not ranked");
     test_require(muse_capture_semantic_title(@"播放按钮") == nil, @"controls are not titles");
+    test_require(muse_capture_semantic_title(@"输入你想搜索的内容") == nil, @"search prompt from device report is not a video title");
+    TestSemanticNode *searchPrompt = test_semantic_node(@"输入你想搜索的内容", nil);
+    TestSemanticNode *searchCard = test_semantic_node(nil, @[searchPrompt, clickedText]);
+    searchCard.parent = page;
+    test_require(muse_title_at_semantic_hit(searchPrompt) == nil, @"search field cannot borrow a neighboring title");
     test_require(muse_capture_semantic_title(@"MIDV-530-LXT.mp4") == nil, @"media filename is not a title");
     test_require(muse_title_is_tap(3, 0.2) && !muse_title_is_tap(25, 0.2) &&
                  !muse_title_is_tap(0, 2.0), @"scrolls and long presses do not select a video");

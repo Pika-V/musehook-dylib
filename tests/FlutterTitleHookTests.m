@@ -63,10 +63,12 @@ static CGRect UIAccessibilityConvertFrameToScreenCoordinates(CGRect rect, UIView
 @end
 static NSUInteger originalNodeUpdates;
 static NSUInteger originalActivations;
+static BOOL nativeSearchDisabled;
 @implementation SemanticsObject
 - (CGRect)accessibilityFrame { return self.frame; }
 - (void)setSemanticsNode:(const void *)node { originalNodeUpdates++; }
 - (id)search:(CGPoint)point {
+    if (nativeSearchDisabled) return nil;
     if (!CGRectContainsPoint(self.frame, point)) return nil;
     for (SemanticsObject *child in self.children) {
         id hit = [child search:point];
@@ -253,8 +255,55 @@ int main(void) {
         [controller touchesBegan:touches withEvent:event]; touch.timestamp = 8.1;
         [controller touchesEnded:touches withEvent:event]; flush();
         require([gFlutterSelectedNode isEqualToString:muse_flutter_node_id(rightTitle)], @"direct title tap selects exact text node");
-        require(gFlutterTitleEvents.count <= 8, @"diagnostic history is bounded");
-        puts("PASS: title hooks, control taps retain selection, early player backfill, flattened card columns and original callbacks");
+
+        // Reproduce the r3 phone report: the first title bound to MIDV-530,
+        // then the next image touch returned no VoiceOver node. A card can
+        // contain its title while its image has no separate semantics node.
+        NSString *secondTitle = @"[LTX]第二个视频自己的标题";
+        SemanticsObject *firstText = node(clicked, CGRectMake(20, 135, 90, 35), nil);
+        SemanticsObject *secondText = node(secondTitle, CGRectMake(130, 135, 90, 35), nil);
+        SemanticsObject *rawFirstCard = node(nil, CGRectMake(20, 40, 90, 130), @[firstText]);
+        SemanticsObject *rawSecondCard = node(nil, CGRectMake(130, 40, 90, 130), @[secondText]);
+        SemanticsObject *rawRoot = node(nil, CGRectMake(20, 40, 200, 650), @[rawFirstCard, rawSecondCard]);
+        rawRoot.accessibilityContainer = view;
+        // Only the root updated: children must come from the live tree, not
+        // from which individual setSemanticsNode callbacks happened to run.
+        gFlutterSemanticObjects = [NSHashTable weakObjectsHashTable]; [rawRoot setSemanticsNode:NULL];
+        nativeSearchDisabled = YES;
+        touch.position = CGPointMake(145, 30); touch.timestamp = 9;
+        [controller touchesBegan:touches withEvent:event]; touch.timestamp = 9.1;
+        [controller touchesEnded:touches withEvent:event]; flush();
+        require([gFlutterSelectedTitle isEqualToString:secondTitle], @"second card image without native hit reads its own contained title");
+        require([gFlutterTouchMatch isEqualToString:@"卡片范围"], @"exact card fallback is diagnosed");
+        NSString *secondURL = @"https://cdn.example/MIDV-592-LXT.mp4";
+        dispatch_sync(gMediaCaptureQueue, ^{ bound = muse_title_for_current_media(secondURL); });
+        require([bound isEqualToString:secondTitle], @"MIDV-592 gets the second selected title instead of candidate 2 or MIDV-530 title");
+
+        // A no-node tap in blank page space must never choose the first/nearest
+        // title. A search/control node inside a card must also be rejected.
+        NSString *selectedNode = nil;
+        touch.position = CGPointMake(145, 240);
+        require(muse_flutter_title_for_touch(controller, touch, nil, &selectedNode) == nil, @"blank space does not select a nearby title");
+        SemanticsObject *search = node(@"输入你想搜索的内容", CGRectMake(130, 40, 90, 40), nil);
+        search.parent = rawSecondCard; rawSecondCard.children = @[secondText, search];
+        touch.position = CGPointMake(145, 20);
+        require(muse_flutter_title_for_touch(controller, touch, nil, &selectedNode) == nil, @"search field overlap blocks card fallback");
+        require(muse_capture_semantic_title(search.accessibilityLabel) == nil, @"device search placeholder is filtered");
+
+        // When an existing card is reused for another video without updating
+        // the registry, capture its current text and bind the next address.
+        rawSecondCard.children = @[secondText];
+        NSString *thirdTitle = @"[LTX]复用卡片后的第三个视频";
+        secondText.accessibilityLabel = thirdTitle;
+        touch.position = CGPointMake(145, 30); touch.timestamp = 10;
+        [controller touchesBegan:touches withEvent:event]; touch.timestamp = 10.1;
+        [controller touchesEnded:touches withEvent:event]; flush();
+        dispatch_sync(gMediaCaptureQueue, ^{ bound = muse_title_for_current_media(@"https://cdn.example/MIDV-600-LXT.mp4"); });
+        require([bound isEqualToString:thirdTitle], @"later reused card reads fresh title on each click");
+        dispatch_sync(gMediaCaptureQueue, ^{ bound = muse_title_for_current_media(secondURL); });
+        require([bound isEqualToString:secondTitle], @"switching again preserves the second video's own title");
+        require(gFlutterTitleEvents.count <= 12, @"diagnostic history is bounded");
+        puts("PASS: sequential video titles, nil native image hit, live/reused cards, search rejection, control retention, early source and original callbacks");
     }
     return 0;
 }

@@ -2530,7 +2530,7 @@ static NSString *muse_diagnostic_report(void) {
         atomic_load(&gFlutterSemanticsHookInstalled) ? @"已安装" : @"未安装",
         atomic_load(&gFlutterSemanticsEnabled) ? @"已启用" : @"等待页面"];
     NSString *report = [NSString stringWithFormat:
-        @"MuseHook 点击标题保留版 2026.12.05-r3\n播放器观察点 %lu/5\nFlutter语义 %@\n语义标题捕获 %lu\n点击观察 %@，命中 %lu\n点击标题 %@\n点击节点 %@\n最近命中 %@\n标题配对过程\n%@\n播放器调用 %lu\n播放地址 %lu\n最近入口 %@\n最近地址 %@\n应用数据抓取 %@\n日志 %@",
+        @"MuseHook 连续视频标题版 2026.12.05-r4\n播放器观察点 %lu/5\nFlutter语义 %@\n语义标题捕获 %lu\n点击观察 %@，命中 %lu\n点击标题 %@\n点击节点 %@\n最近命中 %@\n标题配对过程\n%@\n播放器调用 %lu\n播放地址 %lu\n最近入口 %@\n最近地址 %@\n应用数据抓取 %@\n日志 %@",
         (unsigned long)atomic_load(&gMediaHooksInstalled),
         semanticsStatus,
         (unsigned long)atomic_load(&gFlutterSemanticsTitlesCaptured),

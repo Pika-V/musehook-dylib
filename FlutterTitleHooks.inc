@@ -16,11 +16,12 @@ static NSString *gFlutterTouchNode;
 static NSString *gFlutterTouchPreviousMedia;
 static NSTimeInterval gFlutterTouchBeganAt;
 static NSString *gFlutterLastObservedURL;
+static NSString *gFlutterTouchMatch; // Main-thread semantic hit diagnostics.
 
 static void muse_title_event(NSString *message) {
     if (!gFlutterTitleEvents) gFlutterTitleEvents = [NSMutableArray array];
     [gFlutterTitleEvents addObject:[NSString stringWithFormat:@"%.2f %@", NSProcessInfo.processInfo.systemUptime, message]];
-    while (gFlutterTitleEvents.count > 8) [gFlutterTitleEvents removeObjectAtIndex:0];
+    while (gFlutterTitleEvents.count > 12) [gFlutterTitleEvents removeObjectAtIndex:0];
     mlog(@"标题配对 %@", message);
 }
 
@@ -120,7 +121,38 @@ static id muse_semantic_root(id object) {
     return nil;
 }
 
+static NSArray *muse_flutter_live_semantic_nodes(UIView *view) {
+    NSMutableArray *pending = [NSMutableArray array];
+    NSMutableSet *roots = [NSMutableSet set];
+    for (id object in gFlutterSemanticObjects.allObjects) {
+        id root = muse_semantic_root(object);
+        NSValue *identity = [NSValue valueWithNonretainedObject:root];
+        if (root && ![roots containsObject:identity] && muse_semantic_root_belongs_to_view(root, view)) {
+            [roots addObject:identity];
+            [pending addObject:root];
+        }
+    }
+    // The weak registry records updates, not tree membership. Walk the current
+    // children so reused cards and unchanged labels on later routes are read too.
+    NSMutableSet *visited = [NSMutableSet set];
+    NSMutableArray *nodes = [NSMutableArray array];
+    while (pending.count && nodes.count < 4096) {
+        id object = pending.lastObject; [pending removeLastObject];
+        NSValue *identity = [NSValue valueWithNonretainedObject:object];
+        if ([visited containsObject:identity]) continue;
+        [visited addObject:identity];
+        [nodes addObject:object];
+        id children = muse_object_property(object, NSSelectorFromString(@"children"));
+        if ([children isKindOfClass:NSArray.class]) [pending addObjectsFromArray:children];
+    }
+    return nodes;
+}
+
 static NSString *muse_flutter_title_for_touch(UIViewController *controller, UITouch *touch, id hit, NSString **nodeID) {
+    gFlutterTouchMatch = @"原生节点";
+    if (muse_semantic_control_label(muse_object_property(hit, NSSelectorFromString(@"accessibilityLabel")))) {
+        gFlutterTouchMatch = @"控件"; return nil;
+    }
     NSString *title = muse_title_at_semantic_hit(hit);
     if (title) { if (nodeID) *nodeID = muse_flutter_node_id(hit); return title; }
 
@@ -133,31 +165,60 @@ static NSString *muse_flutter_title_for_touch(UIViewController *controller, UITo
     NSMutableArray *nodes = [NSMutableArray array];
     NSMutableSet<NSString *> *directTitles = [NSMutableSet set];
     NSString *directNode = nil;
+    NSMutableSet<NSString *> *cardTitles = [NSMutableSet set];
+    NSString *cardNode = nil;
+    CGFloat cardArea = CGFLOAT_MAX;
+    BOOL controlHit = NO;
+    NSUInteger titleCount = 0;
     CGRect imageFrame = CGRectNull;
     CGFloat imageArea = CGFLOAT_MAX;
     id imageRoot = nil;
-    for (id object in gFlutterSemanticObjects.allObjects) {
+    for (id object in muse_flutter_live_semantic_nodes(view)) {
         id root = muse_semantic_root(object);
         if (!root || !muse_semantic_root_belongs_to_view(root, view) ||
             ![object respondsToSelector:NSSelectorFromString(@"accessibilityFrame")]) continue;
         CGRect frame = [object accessibilityFrame];
         if (CGRectIsEmpty(frame) || CGRectIsNull(frame) || CGRectIsInfinite(frame)) continue;
         [nodes addObject:object];
-        NSString *label = muse_capture_semantic_title(muse_object_property(object, NSSelectorFromString(@"accessibilityLabel")));
+        NSString *rawLabel = muse_object_property(object, NSSelectorFromString(@"accessibilityLabel"));
+        NSString *label = muse_capture_semantic_title(rawLabel);
+        if (label) titleCount++;
+        if (CGRectContainsPoint(frame, point) && muse_semantic_control_label(rawLabel)) controlHit = YES;
         if (label && CGRectContainsPoint(frame, point)) {
             [directTitles addObject:label];
             directNode = muse_flutter_node_id(object);
         }
         if (!label && object != root && CGRectContainsPoint(frame, point) &&
-            frame.size.width >= 60 && frame.size.height >= 50 && frame.size.width <= 600 && frame.size.height <= 480 &&
-            frame.size.width * frame.size.height < imageArea) {
-            imageFrame = frame;
-            imageArea = frame.size.width * frame.size.height;
-            imageRoot = root;
+            frame.size.width >= 60 && frame.size.height >= 50 && frame.size.width <= 600 && frame.size.height <= 480) {
+            CGFloat area = frame.size.width * frame.size.height;
+            // Flutter's VoiceOver search can return nil over a card's image:
+            // only its text child is focusable. Read the exact containing card,
+            // never expand this search to a whole page or a nearby video.
+            NSString *containedTitle = muse_title_in_semantic_subtree(object);
+            if (containedTitle && area <= cardArea + 0.5) {
+                if (area < cardArea - 0.5) [cardTitles removeAllObjects];
+                cardArea = MIN(cardArea, area);
+                [cardTitles addObject:containedTitle];
+                cardNode = muse_flutter_node_id(object);
+            }
+            if (area < imageArea) {
+                imageFrame = frame; imageArea = area; imageRoot = root;
+            }
         }
     }
+    gFlutterTouchMatch = [NSString stringWithFormat:@"位置 %.0f,%.0f，活动节点 %lu，标题 %lu",
+        point.x, point.y, (unsigned long)nodes.count, (unsigned long)titleCount];
+    if (controlHit) { gFlutterTouchMatch = [gFlutterTouchMatch stringByAppendingString:@"，控件"]; return nil; }
     if (directTitles.count > 1) return nil;
-    if (directTitles.count == 1) { if (nodeID) *nodeID = directNode; return directTitles.anyObject; }
+    if (directTitles.count == 1) {
+        gFlutterTouchMatch = @"标题范围";
+        if (nodeID) *nodeID = directNode; return directTitles.anyObject;
+    }
+    if (cardTitles.count > 1) return nil;
+    if (cardTitles.count == 1) {
+        gFlutterTouchMatch = @"卡片范围";
+        if (nodeID) *nodeID = cardNode; return cardTitles.anyObject;
+    }
     if (CGRectIsNull(imageFrame)) return nil;
     NSMutableSet<NSString *> *belowTitles = [NSMutableSet set];
     NSString *belowNode = nil;
@@ -176,6 +237,7 @@ static NSString *muse_flutter_title_for_touch(UIViewController *controller, UITo
         }
     }
     if (belowTitles.count != 1) return nil;
+    gFlutterTouchMatch = @"图片与标题";
     if (nodeID) *nodeID = belowNode;
     return belowTitles.anyObject;
 }
@@ -193,6 +255,11 @@ static void muse_flutter_touches_began(id object, SEL selector, NSSet<UITouch *>
     @try {
         muse_clear_flutter_touch();
         if (gReady && touches.count == 1 && event.allTouches.count == 1) {
+            // Flutter can disable semantics after an accessibility-state change.
+            // Keep requesting the app-owned tree when the user interacts.
+            id engine = muse_object_property(object, NSSelectorFromString(@"engine"));
+            SEL ensure = NSSelectorFromString(@"ensureSemanticsEnabled");
+            if ([engine respondsToSelector:ensure]) ((void (*)(id, SEL))objc_msgSend)(engine, ensure);
             UITouch *touch = touches.anyObject;
             id node = muse_flutter_node_at_touch(object, touch);
             // Freeze the title at touch-down, before Flutter can replace the route.
@@ -203,8 +270,9 @@ static void muse_flutter_touches_began(id object, SEL selector, NSSet<UITouch *>
             __block NSString *previousMedia = nil;
             dispatch_sync(gMediaCaptureQueue, ^{ previousMedia = gFlutterTitleSelection.lastMedia; });
             gFlutterTouchPreviousMedia = previousMedia;
-            NSString *summary = [NSString stringWithFormat:@"%@ 节点 %@：%@", NSStringFromClass([node class]) ?: @"无节点",
-                                 gFlutterTouchNode ?: @"无", gFlutterTouchTitle ?: @"没有卡片标题"];
+            NSString *summary = [NSString stringWithFormat:@"%@ / %@ 节点 %@：%@", gFlutterTouchMatch,
+                NSStringFromClass([node class]) ?: @"无原生命中",
+                gFlutterTouchNode ?: @"无", gFlutterTouchTitle ?: @"没有卡片标题"];
             dispatch_async(gMediaCaptureQueue, ^{ gFlutterLastHit = summary; });
             gFlutterTitleTouch = touch;
             gFlutterTitleTouchStart = [touch locationInView:nil];
