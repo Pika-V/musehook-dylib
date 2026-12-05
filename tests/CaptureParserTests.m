@@ -177,6 +177,23 @@ static void test_direct_mp4_and_flutter_title_fields(void) {
     test_require([test_candidate(fallbackURL)[@"title"] isEqualToString:@"备用片名"], @"video_name is used when video_title is absent");
 }
 
+static void test_flutter_semantics_title(void) {
+    test_reset();
+    NSString *url = @"https://46e9nz.example/one/original/LXT/MIDV-530-LXT.mp4";
+    NSString *title = @"[LTX]新有菜 黑丝封神之作";
+    test_require([muse_capture_semantic_title(title) isEqualToString:title], @"Flutter semantics title is read as app text");
+    test_require(muse_capture_semantic_title_score(title) >
+                 muse_capture_semantic_title_score(@"播放列表中有很多其他内容以及视频相关的推荐片段"),
+                 @"tagged video title is preferred to surrounding page copy");
+    test_require(muse_capture_semantic_title(@"播放按钮") == nil, @"player controls are not titles");
+    test_require(muse_capture_semantic_title(@"MIDV-530-LXT.mp4") == nil, @"filename is not used as a semantic title");
+    add_candidate(url, nil, nil, nil);
+    add_candidate(url, muse_capture_semantic_title(title), nil, @"Flutter 语义树");
+    test_require(testCandidates.count == 1, @"Flutter semantic title updates existing player URL");
+    test_require([test_candidate(url)[@"title"] isEqualToString:title], @"semantic title is retained for download naming");
+    test_require([test_candidate(url)[@"titleSource"] isEqualToString:@"Flutter 语义树"], @"semantic source is diagnosed");
+}
+
 static void test_chunked_split_url(void) {
     test_reset();
     test_request(23, @"/api/list", @"api.example", NO);
@@ -305,6 +322,7 @@ int main(void) {
         test_raw_fragmented_quoted_url();
         test_two_connections_and_object_titles();
         test_direct_mp4_and_flutter_title_fields();
+        test_flutter_semantics_title();
         test_chunked_split_url();
         test_loopback_query_and_server_direction();
         test_close_delimited();

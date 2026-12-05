@@ -182,6 +182,50 @@ static NSString *muse_capture_json_title(NSDictionary *object) {
     return nil;
 }
 
+// Read labels emitted by Flutter's native semantics tree. This is structured
+// text supplied by the app, not text inferred from pixels.
+static NSString *muse_capture_semantic_title(NSString *text) {
+    if (![text isKindOfClass:[NSString class]]) return nil;
+    NSString *value = [[text componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet]
+                       componentsJoinedByString:@" "];
+    value = [value stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (value.length < 6 || value.length > 120 ||
+        [value rangeOfString:@"://"].location != NSNotFound) return nil;
+
+    NSUInteger cjk = 0;
+    for (NSUInteger index = 0; index < value.length; index++) {
+        unichar ch = [value characterAtIndex:index];
+        if ((ch >= 0x3400 && ch <= 0x4DBF) || (ch >= 0x4E00 && ch <= 0x9FFF) ||
+            (ch >= 0xF900 && ch <= 0xFAFF) || (ch >= 0x3040 && ch <= 0x30FF)) cjk++;
+    }
+    if (cjk < 4) return nil;
+
+    NSString *control = [value stringByReplacingOccurrencesOfString:@"按钮" withString:@""];
+    static NSSet<NSString *> *controls;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        controls = [NSSet setWithArray:@[@"播放", @"暂停", @"返回", @"下载", @"收藏", @"分享",
+                                         @"全屏", @"清晰度", @"选集", @"下一集", @"上一集", @"倍速", @"弹幕"]];
+    });
+    if ([controls containsObject:control]) return nil;
+    return value;
+}
+
+static NSUInteger muse_capture_semantic_title_score(NSString *text) {
+    NSString *title = muse_capture_semantic_title(text);
+    if (!title) return 0;
+    NSUInteger cjk = 0;
+    for (NSUInteger index = 0; index < title.length; index++) {
+        unichar ch = [title characterAtIndex:index];
+        if ((ch >= 0x3400 && ch <= 0x4DBF) || (ch >= 0x4E00 && ch <= 0x9FFF) ||
+            (ch >= 0xF900 && ch <= 0xFAFF) || (ch >= 0x3040 && ch <= 0x30FF)) cjk++;
+    }
+    NSUInteger score = MIN(cjk, (NSUInteger)12) * 10 + MIN(title.length, (NSUInteger)40);
+    if (([title containsString:@"["] && [title containsString:@"]"]) ||
+        ([title containsString:@"【"] && [title containsString:@"】"])) score += 80;
+    return score;
+}
+
 static NSString *muse_capture_decode_json_string(NSString *token) {
     id decoded = [NSJSONSerialization JSONObjectWithData:[token dataUsingEncoding:NSUTF8StringEncoding]
                                                 options:NSJSONReadingFragmentsAllowed error:NULL];
