@@ -55,6 +55,7 @@ jobs:
           static NSMutableSet *gSeenURLs;
           static NSString *gLogPath = @"/test/Documents/暮色下载/hook.log";
           static NSString *out_dir(void) { return @"/test/Documents/暮色下载"; }
+          static NSString *muse_capture_network_report(void) { return @"test socket capture"; }
           static NSString *muse_display_title(NSString *title) {
               NSString *value = [title stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
               if (!value.length) return nil;
