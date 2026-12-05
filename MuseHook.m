@@ -723,6 +723,7 @@ typedef NS_ENUM(NSInteger, CandStatus) {
 @property (atomic, copy) NSDictionary<NSString *, NSString *> *headers;
 @property (atomic, copy) NSString *errorText;
 @property (atomic, copy) NSString *outputPath;
+@property (atomic, copy) NSString *titleSource;
 @end
 
 @implementation MuseCandidate
@@ -741,13 +742,16 @@ static void notify_list_changed(void) {
     });
 }
 
-static MuseCandidate *add_candidate(NSString *url, NSString *title, NSDictionary *headers) {
+static MuseCandidate *add_candidate(NSString *url, NSString *title, NSDictionary *headers, NSString *titleSource) {
     if (url.length < 8) return nil;
     [gLock lock];
     MuseCandidate *existing = gSeen[url];
     if (existing) {
         if (headers.count) existing.headers = headers;
-        if (title.length) existing.title = title;
+        if (title.length) {
+            existing.title = title;
+            existing.titleSource = titleSource;
+        }
         [gLock unlock];
         notify_list_changed();
         return existing;
@@ -755,6 +759,7 @@ static MuseCandidate *add_candidate(NSString *url, NSString *title, NSDictionary
     MuseCandidate *c = [MuseCandidate new];
     c.url = url;
     c.title = title.length ? title : [NSString stringWithFormat:@"候选 %lu", (unsigned long)(gCands.count + 1)];
+    c.titleSource = titleSource;
     c.time = [NSDate date];
     c.selected = NO;
     c.status = CandIdle;
@@ -1763,8 +1768,8 @@ static NSString *muse_display_title(NSString *title) {
             if (!safe.length || [safe isEqualToString:@"."] || [safe isEqualToString:@".."]) safe = @"MuseVideo";
             if (safe.length > 60) safe = [safe substringWithRange:[safe rangeOfComposedCharacterSequencesForRange:NSMakeRange(0, 60)]];
             if ([safe lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > 180) safe = @"MuseVideo";
-            mlog(@"保存命名 标题[%@] 名称[%@] 模块标题[%@]",
-                 candidate.title, safe, muse_display_title(candidate.title) ?: @"未获得");
+            mlog(@"保存命名 标题[%@] 来源[%@] 名称[%@]",
+                 candidate.title, candidate.titleSource ?: @"未获得", safe);
             NSURL *directory = [NSURL fileURLWithPath:out_dir() isDirectory:YES];
             if (![NSFileManager.defaultManager createDirectoryAtURL:directory withIntermediateDirectories:YES attributes:nil error:&error])
                 @throw [NSException exceptionWithName:@"MuseDownload" reason:error.localizedDescription userInfo:nil];
@@ -1884,8 +1889,9 @@ static NSString *muse_diagnostic_report(void);
 - (void)showDiagnostics {
     NSString *report = muse_diagnostic_report();
     for (MuseCandidate *candidate in cand_snapshot()) {
-        report = [report stringByAppendingFormat:@"\n候选标题 %@\n保存路径 %@",
-                  candidate.title, candidate.outputPath ?: @"尚未完成下载"];
+        report = [report stringByAppendingFormat:@"\n候选标题 %@（来源 %@）\n保存路径 %@",
+                  candidate.title, candidate.titleSource ?: @"未获得",
+                  candidate.outputPath ?: @"尚未完成下载"];
         if (candidate.status == CandRunning)
             report = [report stringByAppendingFormat:@"\n下载 %.0f%%，%.0f KB/s，%lu路",
                       candidate.progress * 100, candidate.bytesPerSecond / 1024, (unsigned long)candidate.connections];
@@ -2255,6 +2261,8 @@ static void muse_record_player_call(NSString *event) {
         dispatch_async(gMediaCaptureQueue, ^{ gMediaLastEvent = event; });
 }
 
+static void muse_schedule_visible_title_capture(NSString *url);
+
 static id muse_object_property(id object, SEL selector) {
     if (!object || ![object respondsToSelector:selector]) return nil;
     Method method = class_getInstanceMethod(object_getClass(object), selector);
@@ -2290,23 +2298,48 @@ static void muse_record_media(id value, NSString *title, NSDictionary *headers, 
     NSString *extension = parts.path.pathExtension.lowercaseString;
     if ([@[@"mp3", @"aac", @"wav", @"m4a", @"ogg"] containsObject:extension]) return;
     NSString *capturedURL = [url copy];
-    NSString *capturedTitle = [title copy];
+    NSString *capturedTitle = muse_display_title(title);
+    NSString *mediaStem = muse_video_basename(url);
+    if (capturedTitle.length && mediaStem.length &&
+        [[capturedTitle.stringByDeletingPathExtension lowercaseString] isEqualToString:mediaStem.lowercaseString])
+        capturedTitle = nil;
     NSDictionary *capturedHeaders = [headers copy];
     atomic_fetch_add(&gMediaURLsObserved, 1);
     dispatch_async(gMediaCaptureQueue, ^{
         @autoreleasepool {
             gMediaLastEvent = origin;
             gMediaLastAddress = [NSString stringWithFormat:@"%@%@", parts.host, parts.percentEncodedPath ?: @""];
-            add_candidate(capturedURL, capturedTitle, capturedHeaders);
+            add_candidate(capturedURL, capturedTitle, capturedHeaders,
+                          muse_display_title(capturedTitle) ? origin : nil);
+            if (!muse_display_title(capturedTitle)) muse_schedule_visible_title_capture(capturedURL);
         }
     });
+}
+
+static NSString *muse_media_title_from_dictionary(NSDictionary *object) {
+    // The app's Dart model uses video_title/video_name; BetterPlayer may pass
+    // these as snake_case or camelCase keys in the method-channel arguments.
+    NSArray<NSString *> *preferredKeys = @[@"videotitle", @"title", @"videoname", @"name"];
+    for (NSString *preferred in preferredKeys) {
+        for (id rawKey in object) {
+            if (![rawKey isKindOfClass:[NSString class]]) continue;
+            NSString *key = [[(NSString *)rawKey lowercaseString] stringByReplacingOccurrencesOfString:@"_" withString:@""];
+            key = [key stringByReplacingOccurrencesOfString:@"-" withString:@""];
+            if (![key isEqualToString:preferred]) continue;
+            id rawValue = object[rawKey];
+            if (![rawValue isKindOfClass:[NSString class]]) continue;
+            NSString *value = [rawValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+            if (muse_display_title(value)) return value;
+        }
+    }
+    return nil;
 }
 
 static void muse_collect_media(id object, NSString *title, NSDictionary *headers, NSUInteger depth) {
     if (depth > 12) return;
     if ([object isKindOfClass:[NSDictionary class]]) {
-        id ownTitle = object[@"title"] ?: object[@"name"];
-        NSString *matchingTitle = [ownTitle isKindOfClass:[NSString class]] ? ownTitle : title;
+        NSString *ownTitle = muse_media_title_from_dictionary(object);
+        NSString *matchingTitle = ownTitle ?: title;
         NSDictionary *matchingHeaders = muse_media_headers(object[@"headers"] ?: object[@"httpHeaders"]) ?: headers;
         for (id key in object) {
             id value = object[key];
@@ -2354,8 +2387,155 @@ static void muse_fs_play(id object, SEL selector) {
 static void muse_capture_av_item(id item, NSString *origin) {
     id asset = muse_object_property(item, NSSelectorFromString(@"asset"));
     id url = muse_object_property(asset, NSSelectorFromString(@"URL"));
-    muse_record_media(url, nil, nil, origin);
+    NSString *title = nil;
+    NSArray *metadataLists = @[
+        muse_object_property(item, NSSelectorFromString(@"externalMetadata")) ?: @[],
+        muse_object_property(item, NSSelectorFromString(@"metadata")) ?: @[],
+        muse_object_property(asset, NSSelectorFromString(@"commonMetadata")) ?: @[]
+    ];
+    for (id metadataList in metadataLists) {
+        if (![metadataList isKindOfClass:[NSArray class]]) continue;
+        for (id metadata in metadataList) {
+            id commonKey = muse_object_property(metadata, NSSelectorFromString(@"commonKey"));
+            if (![commonKey isKindOfClass:[NSString class]] ||
+                !([commonKey caseInsensitiveCompare:@"title"] == NSOrderedSame ||
+                  [commonKey caseInsensitiveCompare:@"video_title"] == NSOrderedSame)) continue;
+            id value = muse_object_property(metadata, NSSelectorFromString(@"stringValue")) ?:
+                       muse_object_property(metadata, NSSelectorFromString(@"value"));
+            if ([value isKindOfClass:[NSString class]] && muse_display_title(value)) {
+                title = [value stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+                break;
+            }
+        }
+        if (title.length) break;
+    }
+    muse_record_media(url, title, nil, origin);
 }
+
+static NSUInteger muse_visible_cjk_count(NSString *text) {
+    NSUInteger count = 0;
+    for (NSUInteger index = 0; index < text.length; index++) {
+        unichar ch = [text characterAtIndex:index];
+        if ((ch >= 0x3400 && ch <= 0x4DBF) || (ch >= 0x4E00 && ch <= 0x9FFF)) count++;
+    }
+    return count;
+}
+
+static NSString *muse_select_visible_title(NSArray<NSString *> *texts, NSString *mediaURL) {
+    NSURLComponents *components = [NSURLComponents componentsWithString:mediaURL ?: @""];
+    NSString *mediaStem = components.path.lastPathComponent.stringByDeletingPathExtension.lowercaseString;
+    NSArray<NSString *> *controls = @[@"播放", @"暂停", @"返回", @"下载", @"收藏", @"分享",
+        @"全屏", @"清晰度", @"选集", @"下一集", @"上一集", @"倍速", @"弹幕"];
+    NSString *best = nil;
+    NSUInteger bestScore = 0;
+    for (id rawText in texts) {
+        if (![rawText isKindOfClass:[NSString class]]) continue;
+        NSString *joined = [[(NSString *)rawText componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet]
+                            componentsJoinedByString:@" "];
+        NSString *text = [joined stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        if (text.length < 6 || text.length > 96 || [text containsString:@"://"]) continue;
+        if (mediaStem.length >= 5 && [text.lowercaseString containsString:mediaStem]) continue;
+        NSUInteger cjk = muse_visible_cjk_count(text);
+        if (cjk < 4) continue;
+        BOOL control = NO;
+        for (NSString *word in controls) {
+            if ([text isEqualToString:word] || [text containsString:[word stringByAppendingString:@"按钮"]]) {
+                control = YES; break;
+            }
+        }
+        if (control) continue;
+        NSUInteger score = cjk * 10 + MIN(text.length, (NSUInteger)40);
+        if ([text containsString:@"["] && [text containsString:@"]"]) score += 12;
+        if (score > bestScore) { best = text; bestScore = score; }
+    }
+    return best;
+}
+
+#if TARGET_OS_IPHONE
+#import <Vision/Vision.h>
+static NSMutableSet<NSString *> *gTitleOCRScheduledURLs;
+
+static UIImage *muse_capture_visible_page(void) {
+    @try {
+        UIApplication *app = UIApplication.sharedApplication;
+        UIWindow *window = app.keyWindow;
+        if (!window || window.hidden || window.alpha < 0.05) {
+            for (UIWindow *candidate in app.windows) {
+                if (!candidate.hidden && candidate.alpha >= 0.05 && candidate.windowLevel == UIWindowLevelNormal) {
+                    window = candidate; break;
+                }
+            }
+        }
+        if (!window) return nil;
+        CGFloat scale = MIN(window.screen.scale, 2.0);
+        UIGraphicsBeginImageContextWithOptions(window.bounds.size, NO, scale);
+        BOOL drawn = [window drawViewHierarchyInRect:window.bounds afterScreenUpdates:NO];
+        UIImage *image = drawn ? UIGraphicsGetImageFromCurrentImageContext() : nil;
+        UIGraphicsEndImageContext();
+        return image;
+    } @catch (__unused NSException *exception) { return nil; }
+}
+
+static NSString *muse_recognize_visible_title(CGImageRef image, NSString *mediaURL) {
+    if (!image) return nil;
+    VNRecognizeTextRequest *request = [VNRecognizeTextRequest new];
+    request.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
+    request.recognitionLanguages = @[@"zh-Hans", @"en-US"];
+    request.usesLanguageCorrection = YES;
+    VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithCGImage:image options:@{}];
+    NSError *error = nil;
+    if (![handler performRequests:@[request] error:&error]) {
+        if (error) mlog(@"画面标题识别失败：%@", error.localizedDescription);
+        return nil;
+    }
+    NSMutableArray<NSString *> *texts = [NSMutableArray array];
+    for (VNRecognizedTextObservation *observation in request.results) {
+        VNRecognizedText *candidate = [[observation topCandidates:1] firstObject];
+        if (candidate && candidate.confidence >= 0.35) [texts addObject:candidate.string];
+    }
+    return muse_select_visible_title(texts, mediaURL);
+}
+
+static void muse_schedule_visible_title_capture(NSString *url) {
+    if (!url.length || !gMediaCaptureQueue) return;
+    NSString *capturedURL = [url copy];
+    dispatch_async(gMediaCaptureQueue, ^{
+        if (!gTitleOCRScheduledURLs) gTitleOCRScheduledURLs = [NSMutableSet new];
+        if ([gTitleOCRScheduledURLs containsObject:capturedURL]) return;
+        [gTitleOCRScheduledURLs addObject:capturedURL];
+        for (NSNumber *delay in @[@0.35, @1.25]) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay.doubleValue * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                dispatch_async(gMediaCaptureQueue, ^{
+                    MuseCandidate *existing = gSeen[capturedURL];
+                    if (!existing || muse_display_title(existing.title)) return;
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        UIImage *image = muse_capture_visible_page();
+                        if (!image.CGImage) return;
+                        CGImageRef retainedImage = CGImageRetain(image.CGImage);
+                        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                            NSString *title = muse_recognize_visible_title(retainedImage, capturedURL);
+                            CGImageRelease(retainedImage);
+                            if (!title.length) {
+                                mlog(@"画面未识别到可用标题，继续使用播放地址名：%@", capturedURL);
+                                return;
+                            }
+                            dispatch_async(gMediaCaptureQueue, ^{
+                                MuseCandidate *candidate = gSeen[capturedURL];
+                                if (!candidate || muse_display_title(candidate.title)) return;
+                                add_candidate(capturedURL, title, nil, @"播放器画面文字识别");
+                                mlog(@"画面标题已配对 %@ -> %@", title, capturedURL);
+                            });
+                        });
+                    });
+                });
+            });
+        }
+    });
+}
+#else
+static void muse_schedule_visible_title_capture(NSString *url) { (void)url; }
+#endif
 
 static void muse_av_replace(id object, SEL selector, id item) {
     @try {

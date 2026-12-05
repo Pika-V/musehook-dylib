@@ -25,6 +25,7 @@ jobs:
 
           player_test = r'''
           #import <Foundation/Foundation.h>
+          #include <TargetConditionals.h>
           #include <objc/runtime.h>
           #include <objc/message.h>
           #include <stdatomic.h>
@@ -41,10 +42,25 @@ jobs:
           static NSMutableSet *gSeenURLs;
           static NSString *gLogPath = @"/test/Documents/暮色下载/hook.log";
           static NSString *out_dir(void) { return @"/test/Documents/暮色下载"; }
-          static id add_candidate(NSString *url, NSString *title, NSDictionary *headers) {
+          static NSString *muse_display_title(NSString *title) {
+              NSString *value = [title stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+              if (!value.length) return nil;
+              NSRegularExpression *placeholder = [NSRegularExpression regularExpressionWithPattern:@"^候选\\s*[0-9]+$" options:0 error:NULL];
+              return [placeholder firstMatchInString:value options:0 range:NSMakeRange(0, value.length)] ? nil : value;
+          }
+          static NSString *muse_video_basename(NSString *value) {
+              NSURLComponents *parts = [NSURLComponents componentsWithString:value];
+              NSString *component = parts.percentEncodedPath.lastPathComponent;
+              component = component.stringByRemovingPercentEncoding ?: component;
+              NSString *extension = component.pathExtension.lowercaseString;
+              return [@[@"mp4", @"m4v", @"mov", @"m3u8", @"mkv", @"flv", @"webm", @"ts"] containsObject:extension]
+                  ? component.stringByDeletingPathExtension : nil;
+          }
+          static id add_candidate(NSString *url, NSString *title, NSDictionary *headers, NSString *titleSource) {
               if ([gSeenURLs containsObject:url]) return nil;
               [gSeenURLs addObject:url];
-              NSDictionary *candidate = @{@"url": url, @"title": title ?: @"", @"headers": headers ?: @{}};
+              NSDictionary *candidate = @{@"url": url, @"title": title ?: @"", @"headers": headers ?: @{},
+                                          @"titleSource": titleSource ?: @""};
               [gCandidates addObject:candidate];
               return candidate;
           }
@@ -96,8 +112,16 @@ jobs:
           }
           @end
 
+          @interface TestMetadata : NSObject
+          @property NSString *commonKey;
+          @property NSString *stringValue;
+          @end
+          @implementation TestMetadata
+          @end
+
           @interface TestPlayerItem : NSObject
           @property id asset;
+          @property NSArray *externalMetadata;
           @end
           @implementation TestPlayerItem
           @end
@@ -140,8 +164,10 @@ jobs:
                   call.method = @"setDataSource";
                   NSString *hls = @"https://cdn.example/index.m3u8?sig=a%2Fb+c";
                   NSDictionary *headers = @{@"Referer": @"https://site.example/", @"User-Agent": @"PlayerUA"};
-                  call.arguments = @{@"dataSource": @{@"uri": hls, @"title": @"中文视频", @"headers": headers,
-                                                      @"licenseUrl": @"https://license.example/request"}};
+                  NSString *moduleTitle = @"[LTX]新有菜 黑丝封神之作";
+                  call.arguments = @{@"video_title": moduleTitle, @"video_name": @"MIDV-530-LXT",
+                                     @"dataSource": @{@"uri": hls, @"headers": headers,
+                                                          @"licenseUrl": @"https://license.example/request"}};
                   __block BOOL replied = NO;
                   [plugin handleMethodCall:call result:^(id value) { replied = [value boolValue]; }];
                   flush();
@@ -149,7 +175,11 @@ jobs:
                   require(gCandidates.count == 1, @"one player source; license URL excluded");
                   require([gCandidates[0][@"url"] isEqual:hls], @"signed URL preserved");
                   require([gCandidates[0][@"headers"] isEqual:headers], @"player headers captured");
-                  require([gCandidates[0][@"title"] isEqual:@"中文视频"], @"player title captured");
+                  require([gCandidates[0][@"title"] isEqual:moduleTitle], @"IPA video_title metadata captured from player call");
+                  require([gCandidates[0][@"titleSource"] isEqual:@"BetterPlayer 数据源"], @"title capture source recorded");
+                  require([muse_select_visible_title(@[@"MIDV-530-LXT.mp4", @"播放按钮",
+                             @"当前线路状态", moduleTitle], hls) isEqual:moduleTitle],
+                          @"visible page title beats media filename and UI text");
                   NSString *mp4 = @"https://cdn.example/video.mp4?token=a%2Bb";
                   FSPlayer *fs = [[FSPlayer alloc] initWithContentURL:[NSURL URLWithString:mp4] withOptions:nil];
                   [fs prepareToPlay];
@@ -161,11 +191,16 @@ jobs:
                                                            options:@{@"AVURLAssetHTTPHeaderFieldsKey": headers}];
                   TestPlayerItem *item = [TestPlayerItem new];
                   item.asset = asset;
+                  TestMetadata *itemTitle = [TestMetadata new];
+                  itemTitle.commonKey = @"title";
+                  itemTitle.stringValue = @"AVPlayer metadata title";
+                  item.externalMetadata = @[itemTitle];
                   AVPlayer *player = [AVPlayer new];
                   [player replaceCurrentItemWithPlayerItem:item];
                   [player play];
                   flush();
                   require(gOriginalAVPlayCalls == 1 && gOriginalAVReplaceCalls == 1 && gCandidates.count == 3, @"extensionless proxy and original AVPlayer calls preserved");
+                  require([gCandidates[2][@"title"] isEqual:@"AVPlayer metadata title"], @"AVPlayer external title metadata captured");
                   call.method = @"launchUrl";
                   call.arguments = @{@"url": @"https://site.example/page"};
                   [plugin handleMethodCall:call result:nil];
@@ -912,6 +947,7 @@ jobs:
             -O2 \
             -framework Foundation \
             -framework UIKit \
+            -framework Vision \
             -framework CoreGraphics \
             -framework CoreFoundation \
             -o MuseHook.dylib \

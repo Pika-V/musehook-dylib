@@ -42,11 +42,11 @@
 
 | 入口 | 用途 |
 |---|---|
-| BetterPlayerPlugin 的 `handleMethodCall:result:` | 读取 Flutter 传给播放器的 `uri`、请求头和标题 |
+| BetterPlayerPlugin 的 `handleMethodCall:result:` | 读取 Flutter 传给播放器的 `uri`、请求头，以及 `video_title` / `video_name` 等标题字段 |
 | FSPlayer 的 `prepareToPlay` / `play` | 记录 FSPlayer 使用的播放地址 |
 | AVURLAsset / AVPlayer | 记录 AVFoundation 数据源地址 |
 
-这些入口接收已经准备好的 URL，包括 HTTPS 地址和本机播放代理地址。抓取状态、观察点安装情况和真实日志路径显示在列表页的「诊断」里。
+这些入口接收已经准备好的 URL，包括 HTTPS 地址和本机播放代理地址。如果播放器没有传标题，下载器会在本机读取播放器页当前可见文字，尝试识别标题；截图只在内存中处理，不保存或上传。抓取状态、标题来源、观察点安装情况和真实日志路径显示在列表页的「诊断」里。
 
 命中后**只入队，不下载**。你在列表里点「下载选中」时，才走真正下载流程：
 
@@ -141,7 +141,7 @@ git branch -M main && git push -u origin main
 | 没有悬浮球，但 App 能开 | 看 `hook.log` 有没有「MuseHook 已注入」；没有就说明 bootstrap 没跑起来，检查是否有 `disable` 文件 |
 | 悬浮球在，但列表一直空 | 播放视频后点列表右上角「诊断」，复制观察点、播放器调用、播放地址和真实日志路径 |
 | 有候选，下载失败 | 查看「诊断」里的下载错误。播放器传入的请求头会用于下载请求，缺分片或 HTTP 错误会明确报错 |
-| 标题都是「候选 N」 | 该接口 JSON 里没有 `title` 字段；不影响下载 |
+| 标题还是「候选 N」 | 播放器参数和画面文字识别都没有取得标题；诊断会显示标题来源，下载名会继续回退到播放地址 |
 | 下载到一半 App 被杀 | 本次下载未完成，重新选择下载；成品会在全部成功后发布 |
 
 ### 还是要看崩溃日志
