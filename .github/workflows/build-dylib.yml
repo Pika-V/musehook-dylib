@@ -233,6 +233,13 @@ jobs:
           #include <stdarg.h>
           #include <string.h>
 
+          #include <stdatomic.h>
+          #include <dispatch/dispatch.h>
+          #define MuseIoCount 1
+          static _Atomic unsigned long long gCaptureIoCalls[1];
+          static dispatch_queue_t gCaptureQueue;
+          static NSUInteger gCaptureHttpMessages;
+
           typedef NS_ENUM(NSInteger, CandStatus) { CandIdle, CandRunning, CandDone, CandFailed };
           @interface MuseCandidate : NSObject
           @property (atomic, copy) NSString *url;
