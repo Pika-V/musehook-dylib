@@ -38,15 +38,16 @@
 
 ## 原理
 
-在原生播放器接收数据源时记录播放地址和请求头。
+从应用自己的网络数据流和原生播放器入口取得标题、播放地址和请求头。
 
 | 入口 | 用途 |
 |---|---|
 | BetterPlayerPlugin 的 `handleMethodCall:result:` | 读取 Flutter 传给播放器的 `uri`、请求头，以及 `video_title` / `video_name` 等标题字段 |
 | FSPlayer 的 `prepareToPlay` / `play` | 记录 FSPlayer 使用的播放地址 |
 | AVURLAsset / AVPlayer | 记录 AVFoundation 数据源地址 |
+| Flutter 应用的 HTTP JSON 响应 | 配对同一数据对象里的 video_title / video_name 和播放 URL；补全 AVPlayer 入口没带的标题 |
 
-这些入口接收已经准备好的 URL，包括 HTTPS 地址和本机播放代理地址。如果播放器没有传标题，下载器会在本机读取播放器页当前可见文字，尝试识别标题；截图只在内存中处理，不保存或上传。抓取状态、标题来源、观察点安装情况和真实日志路径显示在列表页的「诊断」里。
+标题从 Flutter 传入播放器的数据，或应用自己的 HTTP JSON 响应中读取；不读取屏幕，也不做 OCR。应用数据响应只在本机解析，用于匹配标题和视频 URL。诊断显示 socket/HTTP 计数、标题来源、播放器观察点和日志路径。
 
 命中后**只入队，不下载**。你在列表里点「下载选中」时，才走真正下载流程：
 
@@ -72,7 +73,7 @@ git branch -M main && git push -u origin main
 > ```bash
 > SDK=$(xcrun --sdk iphoneos --show-sdk-path)
 > xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=15.0 -isysroot "$SDK" \
->   -fobjc-arc -dynamiclib -O2 -framework Foundation -framework UIKit -framework CoreGraphics \
+>   -fobjc-arc -dynamiclib -O2 -framework Foundation -framework UIKit -framework CoreGraphics -lz \
 >   -o MuseHook.dylib MuseHook.m
 > ldid -S MuseHook.dylib
 > ```

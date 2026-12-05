@@ -2,12 +2,12 @@
 //  MuseHook.m — 暮色 手动选择式下载 dylib（TrollFools 注入）
 //
 //  与上一版的区别：**不再自动下载**。
-//    · 播放时只把抓到的 .m3u8 记成「候选」，不产生任何下载流量
+//    · 播放时只把抓到的播放地址记成「候选」，不产生任何下载流量
 //    · 暮色界面右侧浮出一个悬浮球，角标 = 新候选数
 //    · 点悬浮球 → 原生列表，勾选 → 点「下载选中」才真正下
 //
-//  原理：在原生播放器的数据源入口记录 URL 和请求头。
-//        dylib 观察 BetterPlayer、FSPlayer 和 AVURLAsset 收到的明文播放地址。
+//  原理：观察原生播放器的数据源，并解析 Flutter 的 HTTP JSON 响应。
+//        从 video_title/video_name 和对应播放 URL 直接建立标题映射。
 //        UI 把悬浮球加到应用现有主窗口，列表由现有控制器弹出。
 //
 
@@ -898,6 +898,22 @@ static NSString *muse_display_title(NSString *title) {
     });
     if ([placeholder firstMatchInString:value options:0 range:NSMakeRange(0, value.length)]) return nil;
     return value;
+}
+
+// Capture app-owned HTTP JSON over its socket stream so Flutter model fields
+// can name the matching player URL without reading pixels from the UI.
+#include "CaptureParser.inc"
+#include "CaptureHooks.inc"
+
+static NSString *muse_capture_network_report(void) {
+    unsigned long long calls = 0;
+    for (NSUInteger index = 0; index < MuseIoCount; index++)
+        calls += atomic_load(&gCaptureIoCalls[index]);
+    __block NSUInteger httpMessages = 0;
+    if (gCaptureQueue)
+        dispatch_sync(gCaptureQueue, ^{ httpMessages = gCaptureHttpMessages; });
+    return [NSString stringWithFormat:@"系统 socket 调用 %llu，HTTP 消息 %lu",
+            calls, (unsigned long)httpMessages];
 }
 
 @interface MuseDownloadJob : NSObject
@@ -2261,8 +2277,6 @@ static void muse_record_player_call(NSString *event) {
         dispatch_async(gMediaCaptureQueue, ^{ gMediaLastEvent = event; });
 }
 
-static void muse_schedule_visible_title_capture(NSString *url);
-
 static id muse_object_property(id object, SEL selector) {
     if (!object || ![object respondsToSelector:selector]) return nil;
     Method method = class_getInstanceMethod(object_getClass(object), selector);
@@ -2311,7 +2325,6 @@ static void muse_record_media(id value, NSString *title, NSDictionary *headers, 
             gMediaLastAddress = [NSString stringWithFormat:@"%@%@", parts.host, parts.percentEncodedPath ?: @""];
             add_candidate(capturedURL, capturedTitle, capturedHeaders,
                           muse_display_title(capturedTitle) ? origin : nil);
-            if (!muse_display_title(capturedTitle)) muse_schedule_visible_title_capture(capturedURL);
         }
     });
 }
@@ -2412,131 +2425,6 @@ static void muse_capture_av_item(id item, NSString *origin) {
     muse_record_media(url, title, nil, origin);
 }
 
-static NSUInteger muse_visible_cjk_count(NSString *text) {
-    NSUInteger count = 0;
-    for (NSUInteger index = 0; index < text.length; index++) {
-        unichar ch = [text characterAtIndex:index];
-        if ((ch >= 0x3400 && ch <= 0x4DBF) || (ch >= 0x4E00 && ch <= 0x9FFF)) count++;
-    }
-    return count;
-}
-
-static NSString *muse_select_visible_title(NSArray<NSString *> *texts, NSString *mediaURL) {
-    NSURLComponents *components = [NSURLComponents componentsWithString:mediaURL ?: @""];
-    NSString *mediaStem = components.path.lastPathComponent.stringByDeletingPathExtension.lowercaseString;
-    NSArray<NSString *> *controls = @[@"播放", @"暂停", @"返回", @"下载", @"收藏", @"分享",
-        @"全屏", @"清晰度", @"选集", @"下一集", @"上一集", @"倍速", @"弹幕"];
-    NSString *best = nil;
-    NSUInteger bestScore = 0;
-    for (id rawText in texts) {
-        if (![rawText isKindOfClass:[NSString class]]) continue;
-        NSString *joined = [[(NSString *)rawText componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet]
-                            componentsJoinedByString:@" "];
-        NSString *text = [joined stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-        if (text.length < 6 || text.length > 96 || [text containsString:@"://"]) continue;
-        if (mediaStem.length >= 5 && [text.lowercaseString containsString:mediaStem]) continue;
-        NSUInteger cjk = muse_visible_cjk_count(text);
-        if (cjk < 4) continue;
-        BOOL control = NO;
-        for (NSString *word in controls) {
-            if ([text isEqualToString:word] || [text containsString:[word stringByAppendingString:@"按钮"]]) {
-                control = YES; break;
-            }
-        }
-        if (control) continue;
-        NSUInteger score = cjk * 10 + MIN(text.length, (NSUInteger)40);
-        if ([text containsString:@"["] && [text containsString:@"]"]) score += 12;
-        if (score > bestScore) { best = text; bestScore = score; }
-    }
-    return best;
-}
-
-#if TARGET_OS_IPHONE
-#import <Vision/Vision.h>
-static NSMutableSet<NSString *> *gTitleOCRScheduledURLs;
-
-static UIImage *muse_capture_visible_page(void) {
-    @try {
-        UIApplication *app = UIApplication.sharedApplication;
-        UIWindow *window = app.keyWindow;
-        if (!window || window.hidden || window.alpha < 0.05) {
-            for (UIWindow *candidate in app.windows) {
-                if (!candidate.hidden && candidate.alpha >= 0.05 && candidate.windowLevel == UIWindowLevelNormal) {
-                    window = candidate; break;
-                }
-            }
-        }
-        if (!window) return nil;
-        CGFloat scale = MIN(window.screen.scale, 2.0);
-        UIGraphicsBeginImageContextWithOptions(window.bounds.size, NO, scale);
-        BOOL drawn = [window drawViewHierarchyInRect:window.bounds afterScreenUpdates:NO];
-        UIImage *image = drawn ? UIGraphicsGetImageFromCurrentImageContext() : nil;
-        UIGraphicsEndImageContext();
-        return image;
-    } @catch (__unused NSException *exception) { return nil; }
-}
-
-static NSString *muse_recognize_visible_title(CGImageRef image, NSString *mediaURL) {
-    if (!image) return nil;
-    VNRecognizeTextRequest *request = [VNRecognizeTextRequest new];
-    request.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
-    request.recognitionLanguages = @[@"zh-Hans", @"en-US"];
-    request.usesLanguageCorrection = YES;
-    VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithCGImage:image options:@{}];
-    NSError *error = nil;
-    if (![handler performRequests:@[request] error:&error]) {
-        if (error) mlog(@"画面标题识别失败：%@", error.localizedDescription);
-        return nil;
-    }
-    NSMutableArray<NSString *> *texts = [NSMutableArray array];
-    for (VNRecognizedTextObservation *observation in request.results) {
-        VNRecognizedText *candidate = [[observation topCandidates:1] firstObject];
-        if (candidate && candidate.confidence >= 0.35) [texts addObject:candidate.string];
-    }
-    return muse_select_visible_title(texts, mediaURL);
-}
-
-static void muse_schedule_visible_title_capture(NSString *url) {
-    if (!url.length || !gMediaCaptureQueue) return;
-    NSString *capturedURL = [url copy];
-    dispatch_async(gMediaCaptureQueue, ^{
-        if (!gTitleOCRScheduledURLs) gTitleOCRScheduledURLs = [NSMutableSet new];
-        if ([gTitleOCRScheduledURLs containsObject:capturedURL]) return;
-        [gTitleOCRScheduledURLs addObject:capturedURL];
-        for (NSNumber *delay in @[@0.35, @1.25]) {
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay.doubleValue * NSEC_PER_SEC)),
-                           dispatch_get_main_queue(), ^{
-                dispatch_async(gMediaCaptureQueue, ^{
-                    MuseCandidate *existing = gSeen[capturedURL];
-                    if (!existing || muse_display_title(existing.title)) return;
-                    dispatch_async(dispatch_get_main_queue(), ^{
-                        UIImage *image = muse_capture_visible_page();
-                        if (!image.CGImage) return;
-                        CGImageRef retainedImage = CGImageRetain(image.CGImage);
-                        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-                            NSString *title = muse_recognize_visible_title(retainedImage, capturedURL);
-                            CGImageRelease(retainedImage);
-                            if (!title.length) {
-                                mlog(@"画面未识别到可用标题，继续使用播放地址名：%@", capturedURL);
-                                return;
-                            }
-                            dispatch_async(gMediaCaptureQueue, ^{
-                                MuseCandidate *candidate = gSeen[capturedURL];
-                                if (!candidate || muse_display_title(candidate.title)) return;
-                                add_candidate(capturedURL, title, nil, @"播放器画面文字识别");
-                                mlog(@"画面标题已配对 %@ -> %@", title, capturedURL);
-                            });
-                        });
-                    });
-                });
-            });
-        }
-    });
-}
-#else
-static void muse_schedule_visible_title_capture(NSString *url) { (void)url; }
-#endif
-
 static void muse_av_replace(id object, SEL selector, id item) {
     @try {
         muse_record_player_call(@"AVPlayer 更换数据源");
@@ -2608,11 +2496,11 @@ static NSString *muse_diagnostic_report(void) {
     }
     NSString *logPath = gLogPath ?: [out_dir() stringByAppendingPathComponent:@"hook.log"];
     NSString *report = [NSString stringWithFormat:
-        @"MuseHook One 修复包生成版 2026.11.28\n观察点 %lu/5\n播放器调用 %lu\n播放地址 %lu\n最近入口 %@\n最近地址 %@\n日志 %@",
+        @"MuseHook One 修复包生成版 2026.11.28\n观察点 %lu/5\n播放器调用 %lu\n播放地址 %lu\n最近入口 %@\n最近地址 %@\n应用数据抓取 %@\n日志 %@",
         (unsigned long)atomic_load(&gMediaHooksInstalled),
         (unsigned long)atomic_load(&gMediaCallsObserved),
         (unsigned long)atomic_load(&gMediaURLsObserved),
-        event ?: @"等待播放", address ?: @"等待播放", logPath];
+        event ?: @"等待播放", address ?: @"等待播放", muse_capture_network_report(), logPath];
     return [report stringByAppendingFormat:@"\n\n%@\n\nOne 修复\n%@", muse_one_local_report(),
             gOneFixResult ?: @"点击「修复 One」验证并生成安装包"];
 }
@@ -2632,7 +2520,8 @@ static void muse_bootstrap(void) {
         gUnseen = 0;
         (void)out_dir();
         muse_media_capture_start();
-        mlog(@"MuseHook 已注入（播放器抓取版）· 输出: %@", out_dir());
+        muse_capture_start();
+        mlog(@"MuseHook 已注入（播放器与 Flutter 数据抓取版）· 输出: %@", out_dir());
         gReady = YES;
 
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),

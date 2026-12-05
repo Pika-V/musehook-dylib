@@ -17,6 +17,19 @@ jobs:
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-path
 
+      - name: Test direct Flutter title and socket capture
+        run: |
+          TEST_DIR="$RUNNER_TEMP/musehook-network-tests"
+          mkdir -p "$TEST_DIR"
+          xcrun clang -fobjc-arc -framework Foundation -lz -I "$GITHUB_WORKSPACE" \
+            tests/CaptureParserTests.m -o "$TEST_DIR/capture-parser-tests"
+          "$TEST_DIR/capture-parser-tests"
+          xcrun clang -fobjc-arc -dynamiclib -framework Foundation -lz -I "$GITHUB_WORKSPACE" \
+            tests/CaptureHookTestLibrary.m -o "$TEST_DIR/capture-hook-tests.dylib"
+          xcrun clang tests/CaptureHookTest.c -o "$TEST_DIR/capture-hook-tests"
+          DYLD_INSERT_LIBRARIES="$TEST_DIR/capture-hook-tests.dylib" DYLD_FORCE_FLAT_NAMESPACE=1 \
+            "$TEST_DIR/capture-hook-tests"
+
       - name: Test player observers and downloads
         run: |
           python3 - <<'PY'
@@ -177,9 +190,6 @@ jobs:
                   require([gCandidates[0][@"headers"] isEqual:headers], @"player headers captured");
                   require([gCandidates[0][@"title"] isEqual:moduleTitle], @"IPA video_title metadata captured from player call");
                   require([gCandidates[0][@"titleSource"] isEqual:@"BetterPlayer 数据源"], @"title capture source recorded");
-                  require([muse_select_visible_title(@[@"MIDV-530-LXT.mp4", @"播放按钮",
-                             @"当前线路状态", moduleTitle], hls) isEqual:moduleTitle],
-                          @"visible page title beats media filename and UI text");
                   NSString *mp4 = @"https://cdn.example/video.mp4?token=a%2Bb";
                   FSPlayer *fs = [[FSPlayer alloc] initWithContentURL:[NSURL URLWithString:mp4] withOptions:nil];
                   [fs prepareToPlay];
@@ -948,9 +958,9 @@ jobs:
             -O2 \
             -framework Foundation \
             -framework UIKit \
-            -framework Vision \
             -framework CoreGraphics \
             -framework CoreFoundation \
+            -lz \
             -o MuseHook.dylib \
             MuseHook.m
           ls -lh MuseHook.dylib
