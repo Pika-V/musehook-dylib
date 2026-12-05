@@ -226,6 +226,7 @@ jobs:
           @interface MuseCandidate : NSObject
           @property (atomic, copy) NSString *url;
           @property (atomic, copy) NSString *title;
+          @property (atomic, copy) NSString *titleSource;
           @property (atomic, copy) NSDictionary *headers;
           @property (atomic, copy) NSString *errorText;
           @property (atomic, copy) NSString *outputPath;
